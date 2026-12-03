@@ -34,7 +34,7 @@ jest.mock('@/components/TabletSidebarShell', () => {
   const { View } = require('react-native');
 
   return {
-    TabletSidebarShell: (props: any) => {
+    TabletSidebarShell: (props: Record<string, unknown>) => {
       mockTabletSidebarShell(props);
       return React.createElement(View, { testID: 'tablet-sidebar-shell' });
     },
@@ -46,7 +46,7 @@ jest.mock('@/components/QuickUnlockPrompt', () => {
   const { View } = require('react-native');
 
   return {
-    QuickUnlockPrompt: (props: any) => {
+    QuickUnlockPrompt: (props: Record<string, unknown>) => {
       mockQuickUnlockPrompt(props);
       return React.createElement(View, { testID: 'quick-unlock-prompt' });
     },
@@ -57,7 +57,10 @@ jest.mock('expo-router', () => {
   const React = require('react');
   const { View } = require('react-native');
 
-  function Tabs(props: any) {
+  function Tabs(props: {
+    tabBar?: (tabBarProps: typeof mockTabBarProps) => React.ReactNode;
+    children?: React.ReactNode;
+  }) {
     mockTabs(props);
 
     return React.createElement(
@@ -68,7 +71,7 @@ jest.mock('expo-router', () => {
     );
   }
 
-  Tabs.Screen = (props: any) => {
+  Tabs.Screen = (props: { name: string }) => {
     mockTabsScreen(props);
     return React.createElement(View, { testID: `tab-screen-${props.name}` });
   };

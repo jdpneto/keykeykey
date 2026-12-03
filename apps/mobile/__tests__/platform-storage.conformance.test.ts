@@ -1,4 +1,5 @@
 import { describePlatformStorageConformance } from '@keykeykey/core/testing';
+import { createMobilePlatformStorage } from '../lib/sync';
 
 // --- Mock state (object refs so jest.mock factories can close over them) ---
 const fileStore: Record<string, string> = {};
@@ -42,7 +43,7 @@ jest.mock('expo-secure-store', () => ({
 }));
 
 // --- expo-sqlite mock ---
-const mockRunAsync = jest.fn(async (sql: string, params?: any[]) => {
+const mockRunAsync = jest.fn(async (sql: string, params?: string[]) => {
   if (sql.includes('INSERT OR REPLACE')) {
     const [id, type, encrypted_data, created_at, updated_at] = params!;
     const idx = sqliteRows.findIndex((r) => r.id === id);
@@ -80,8 +81,6 @@ jest.mock('../modules/app-group-path', () => ({
   deleteBiometricDEKNative: jest.fn(async () => true),
   runKeychainDiagnostic: jest.fn(() => ''),
 }));
-
-const { createMobilePlatformStorage } = require('../lib/sync');
 
 function resetMockState() {
   Object.keys(fileStore).forEach((k) => delete fileStore[k]);

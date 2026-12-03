@@ -9,7 +9,7 @@
     "test": "jest --passWithNoTests",
     "test:watch": "jest --watchAll",
     "test:coverage": "jest --coverage --passWithNoTests",
-    "lint": "eslint app/ components/ lib/",
+    "lint": "eslint app/ components/ lib/ modules/ __tests__/ plugins/ scripts/ targets/ app.config.js index.js metro.config.js",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist .expo",
     "android": "expo run:android",

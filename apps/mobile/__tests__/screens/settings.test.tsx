@@ -10,7 +10,7 @@ jest.mock('react-native', () => {
   const React = require('react');
   RN.useColorScheme = jest.fn(() => 'light');
   // Modal doesn't render through the portal in Jest; render children inline when visible.
-  RN.Modal = ({ children, visible }: any) =>
+  RN.Modal = ({ children, visible }: { children?: React.ReactNode; visible?: boolean }) =>
     visible ? React.createElement(RN.View, null, children) : null;
   RN.ActionSheetIOS = {
     ...RN.ActionSheetIOS,
@@ -121,7 +121,7 @@ jest.mock('@keykeykey/ui', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 const realOS = Platform.OS;

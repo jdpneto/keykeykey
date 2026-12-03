@@ -1,5 +1,6 @@
 import React from 'react';
-import { render, fireEvent } from '@testing-library/react-native';
+import { render } from '@testing-library/react-native';
+import { generatePassword } from '@keykeykey/core';
 import GeneratorScreen from '../../app/(tabs)/generator';
 
 jest.mock('react-native', () => {
@@ -62,7 +63,7 @@ jest.mock('@keykeykey/ui', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children, ...props }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 jest.mock('@keykeykey/core', () => ({
@@ -102,7 +103,6 @@ describe('GeneratorScreen', () => {
   });
 
   it('calls core generatePassword on render', async () => {
-    const { generatePassword } = require('@keykeykey/core');
     await render(<GeneratorScreen />);
     expect(generatePassword).toHaveBeenCalled();
   });

@@ -13,7 +13,10 @@ import {
   loadAllEncryptedItems,
   deleteEncryptedItem,
   deleteAllEncryptedItems,
+  type StoredItem,
 } from '../../lib/storage';
+import * as SecureStore from 'expo-secure-store';
+import * as native from '../../modules/app-group-path';
 
 // --- Mock the native bridge that returns the team-prefixed access group ---
 // storage.ts resolves this once at module load and bakes the resulting group
@@ -54,8 +57,8 @@ jest.mock('expo-secure-store', () => ({
 }));
 
 // --- Mock expo-sqlite ---
-const sqliteRows: Record<string, any>[] = [];
-const mockRunAsync = jest.fn(async (sql: string, params?: any[]) => {
+const sqliteRows: StoredItem[] = [];
+const mockRunAsync = jest.fn(async (sql: string, params?: string[]) => {
   if (sql.includes('INSERT OR REPLACE')) {
     const [id, type, encrypted_data, created_at, updated_at] = params!;
     const existingIdx = sqliteRows.findIndex((r) => r.id === id);
@@ -108,9 +111,7 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('saves biometric DEK with authentication requirement', async () => {
-    const SecureStore = require('expo-secure-store');
-    const native = require('../../modules/app-group-path');
-    native.saveBiometricDEKNative.mockResolvedValueOnce(true);
+    jest.mocked(native.saveBiometricDEKNative).mockResolvedValueOnce(true);
 
     await saveBiometricDEK('dek-base64');
 
@@ -123,9 +124,7 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('does not fall back to SecureStore for iOS biometric DEK when the native writer fails', async () => {
-    const SecureStore = require('expo-secure-store');
-    const native = require('../../modules/app-group-path');
-    native.saveBiometricDEKNative.mockResolvedValueOnce(false);
+    jest.mocked(native.saveBiometricDEKNative).mockResolvedValueOnce(false);
 
     await expect(saveBiometricDEK('dek-base64')).rejects.toThrow(
       'Failed to save biometric unlock key',
@@ -150,7 +149,6 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('persists biometric-enabled flag without requiring authentication', async () => {
-    const SecureStore = require('expo-secure-store');
     expect(await isBiometricEnabled()).toBe(false);
 
     await setBiometricEnabledFlag(true);

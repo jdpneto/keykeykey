@@ -135,7 +135,16 @@ const mockHeader = {
   recoveryWrappedDEK: mockWrappedDEK,
 };
 
-const mockStoreState: any = {
+// Hand-rolled stand-in for the core vault store's state: the fields the
+// provider reads, plus jest.fn() actions the tests assert on.
+interface MockStoreState {
+  status: string;
+  items: unknown[];
+  header: typeof mockHeader | null;
+  [action: string]: unknown;
+}
+
+const mockStoreState: MockStoreState = {
   status: 'locked',
   items: [],
   header: null,
