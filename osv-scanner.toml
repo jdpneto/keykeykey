@@ -1,16 +1,11 @@
-# Active ignores — each has NO fixed release upstream (OSV: last_affected = latest
-# version). Re-check on or before the ignoreUntil date and drop as soon as a fix ships.
+# Active ignores — each must name the advisory, a dated ignoreUntil and a reason.
+# Re-check on or before the ignoreUntil date and drop as soon as the vulnerable
+# version leaves the lockfile. There are currently none.
 # Past ignores (turbo GHSA-3qcw-2rhx-2726 / GHSA-hcf7-66rw-9f5r) were removed
 # 2026-06-10 when turbo 2.9.17 became installable. decode-uri-component
 # GHSA-vcc3-ghjq-m6fr (and its local patch) were dropped with Expo SDK 58, whose
 # expo-router no longer depends on query-string@7 / decode-uri-component.
-
-[[IgnoredVulns]]
-id = "GHSA-86w9-cpqp-85rv"
-ignoreUntil = 2027-01-03
-reason = "node-forge <=1.4.0 (latest) RSA PKCS#1 v1.5 signature-verification laxity. Dev tooling only (web-ext's adbkit for Firefox-Android dev, @expo/cli / @expo/code-signing-certificates for EAS update signing, which this app does not use); not shipped in any app bundle; app crypto uses @noble/*. No fixed version exists."
-
-[[IgnoredVulns]]
-id = "GHSA-mrhx-c7xc-m3w5"
-ignoreUntil = 2027-01-26
-reason = "zod 3.x (3.25.76 is the last 3.x) unbounded issue accumulation on oversized arrays; fixed only in 4.6.6, no 3.x fix. Only zod 3 user is @expo/cli (57 and 58 both depend on zod ^3.25.76) validating our own app config at build time — dev tooling, never user input, not shipped in any app bundle. The app's own zod (@keykeykey/core) is ^4.6.7, which is fixed. Drop when @expo/cli moves to zod 4."
+# node-forge GHSA-86w9-cpqp-85rv (withdrawn duplicate of GHSA-2g46-22mc-6gwp) was
+# dropped 2026-12-03 when the 'node-forge@<1.4.4' override moved it to 1.4.4.
+# zod GHSA-mrhx-c7xc-m3w5 (zod 3.25.76 via @expo/cli) was dropped 2026-12-03 with
+# the Expo SDK 58.0.26 patch alignment: @expo/cli 58.1.21 no longer depends on zod.
