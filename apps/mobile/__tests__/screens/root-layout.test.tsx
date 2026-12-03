@@ -1,5 +1,8 @@
 import React from 'react';
-import { render, waitFor } from '@testing-library/react-native';
+import { render, waitFor, type RenderResult } from '@testing-library/react-native';
+
+type JsonElement = NonNullable<ReturnType<RenderResult['toJSON']>>;
+type JsonNode = JsonElement['children'][number];
 
 const mockReplace = jest.fn();
 const mockStack = jest.fn();
@@ -31,12 +34,12 @@ jest.mock('expo-router', () => {
   const React = require('react');
   const { View } = require('react-native');
 
-  function Stack(props: any) {
+  function Stack(props: { children?: React.ReactNode }) {
     mockStack(props);
     return React.createElement(View, { testID: 'root-stack' }, props.children);
   }
 
-  (Stack as any).Screen = (props: any) => {
+  Stack.Screen = (props: { name: string }) => {
     mockStackScreen(props);
     return React.createElement(View, { testID: `stack-screen-${props.name}` });
   };
@@ -52,7 +55,7 @@ jest.mock('expo-status-bar', () => {
   const { View } = require('react-native');
 
   return {
-    StatusBar: (props: any) => {
+    StatusBar: (props: Record<string, unknown>) => {
       mockStatusBar(props);
       return React.createElement(View, { testID: 'status-bar', ...props });
     },
@@ -72,7 +75,7 @@ jest.mock('@/lib/theme-provider', () => {
   const { View } = require('react-native');
 
   return {
-    ThemeProvider: ({ children }: any) => {
+    ThemeProvider: ({ children }: { children?: React.ReactNode }) => {
       mockThemeProvider({ children });
       return React.createElement(View, { testID: 'theme-provider' }, children);
     },
@@ -85,7 +88,7 @@ jest.mock('@/lib/vault-context', () => {
   const { View } = require('react-native');
 
   return {
-    VaultProvider: ({ children }: any) => {
+    VaultProvider: ({ children }: { children?: React.ReactNode }) => {
       mockVaultProvider({ children });
       return React.createElement(View, { testID: 'vault-provider' }, children);
     },
@@ -98,7 +101,7 @@ jest.mock('@/lib/orientation-preference', () => {
   const { View } = require('react-native');
 
   return {
-    OrientationPreferenceProvider: ({ children }: any) => {
+    OrientationPreferenceProvider: ({ children }: { children?: React.ReactNode }) => {
       mockOrientationPreferenceProvider({ children });
       return React.createElement(View, { testID: 'orientation-preference-provider' }, children);
     },
@@ -109,11 +112,21 @@ jest.mock('@/lib/orientation-preference', () => {
   };
 });
 
-const RootLayout = require('../../app/_layout').default;
+// Loaded with require() after the mock consts above are initialized: the
+// layout calls setArgon2Adapter(nativeArgon2Adapter) at module load, and a
+// hoisted ES import would run that before mockSetArgon2Adapter exists.
+const RootLayout: typeof import('../../app/_layout').default = require('../../app/_layout').default;
 
-function getChildTestIds(node: any): string[] {
-  return (node?.children ?? [])
-    .map((child: any) => child?.props?.testID)
+function asElement(node: JsonNode | null | undefined): JsonElement {
+  if (!node || typeof node === 'string') {
+    throw new Error('Expected a rendered element, got ' + JSON.stringify(node));
+  }
+  return node;
+}
+
+function getChildTestIds(node: JsonElement): string[] {
+  return node.children
+    .map((child) => (typeof child === 'string' ? undefined : child.props.testID))
     .filter((testID: string | undefined): testID is string => Boolean(testID));
 }
 
@@ -140,9 +153,9 @@ describe('RootLayout', () => {
 
   it('wraps the vault tree with the orientation preference provider inside the theme provider', async () => {
     const { toJSON } = await render(<RootLayout />);
-    const tree = toJSON() as any;
-    const orientationProvider = tree.children[0];
-    const vaultProvider = orientationProvider.children[0];
+    const tree = asElement(toJSON());
+    const orientationProvider = asElement(tree.children[0]);
+    const vaultProvider = asElement(orientationProvider.children[0]);
 
     expect(tree.props.testID).toBe('theme-provider');
     expect(orientationProvider.props.testID).toBe('orientation-preference-provider');
@@ -152,8 +165,8 @@ describe('RootLayout', () => {
 
   it('renders the orientation preference controller inside the app root before chrome', async () => {
     const { toJSON, getByTestId } = await render(<RootLayout />);
-    const tree = toJSON() as any;
-    const appRoot = tree.children[0].children[0].children[0];
+    const tree = asElement(toJSON());
+    const appRoot = asElement(asElement(asElement(tree.children[0]).children[0]).children[0]);
 
     expect(getByTestId('orientation-preference-controller')).toBeTruthy();
     expect(getChildTestIds(appRoot)).toEqual([

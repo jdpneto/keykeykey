@@ -130,7 +130,7 @@ Master Password → Argon2id → KEK → encrypts DEK → DEK encrypts vault ite
 - Core crypto modules require **100% statement/line coverage, 90% branch, 100% function** coverage
 - Core uses property-based testing with `fast-check` for crypto operations
 - Mobile tests use Jest with `jest-expo` preset and `moduleNameMapper` for workspace imports
-- CI runs 10 parallel jobs including SAST (Semgrep), secret scanning (gitleaks), license compliance, and crypto benchmarks
+- CI runs 12 parallel jobs plus the `build` gate, including SAST (Semgrep), secret scanning (gitleaks), osv-scanner (pnpm + desktop `Cargo.lock`), license compliance, crypto benchmarks, and `test-desktop-rust` (cargo fmt/clippy/test incl. the Argon2id KAT + a release `custom-protocol` build on macOS, Linux and Windows)
 
 ### Automated UI Testing (Tauri MCP / Desktop)
 
@@ -209,10 +209,11 @@ Personal Team profiles expire after 7 days — rebuild weekly. On first launch o
 
 ## Local Network Testing (WebDAV)
 
-When testing sync against a local network WebDAV server (e.g., `http://192.168.1.217:8080`), two security guards must be temporarily bypassed:
+When testing sync against a local network WebDAV server (e.g., `http://192.168.1.217:8080`), three security guards must be temporarily bypassed:
 
-1. **`packages/core/src/sync/webdav-adapter.ts`** — Add `http://192.168.` to the allowed URL prefixes in the constructor
+1. **`packages/core/src/sync/adapters/webdav-adapter.ts`** — Add `http://192.168.` to the allowed URL prefixes in the constructor
 2. **`apps/desktop/src-tauri/src/http_proxy.rs`** — Comment out the `192.168.0.0/16` block in `is_blocked_ip()`
+3. **`apps/desktop/src-tauri/src/http_proxy.rs`** — For a plain-`http://` server, also allow that host in `is_plain_http_allowed()` (the Rust proxy otherwise only accepts `http://` for `localhost` / `127.0.0.1` / `[::1]`, and `set_sync_url_prefix` refuses the URL)
 
 **IMPORTANT:** Always revert these changes before committing. They must NEVER be merged to main. Search for `LOCAL TESTING ONLY` to find the changes.
 

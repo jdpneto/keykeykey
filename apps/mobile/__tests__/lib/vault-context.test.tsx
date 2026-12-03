@@ -34,6 +34,7 @@ jest.mock('../../lib/storage', () => ({
   deletePinAttempts: jest.fn(),
   setQuickUnlockPromptShown: jest.fn(),
   isQuickUnlockPromptShown: jest.fn().mockResolvedValue(false),
+  migrateKeychainAccessibility: jest.fn().mockResolvedValue(undefined),
 }));
 
 // Import after mock declaration
@@ -53,6 +54,8 @@ const mockStorage = jest.requireMock('../../lib/storage') as {
   isBiometricEnabled: jest.Mock;
   deletePinData: jest.Mock;
   deletePinAttempts: jest.Mock;
+  loadPinData: jest.Mock;
+  migrateKeychainAccessibility: jest.Mock;
 };
 
 // Mock @keykeykey/core/sync (SyncLifecycle)
@@ -133,7 +136,16 @@ const mockHeader = {
   recoveryWrappedDEK: mockWrappedDEK,
 };
 
-const mockStoreState: any = {
+// Hand-rolled stand-in for the core vault store's state: the fields the
+// provider reads, plus jest.fn() actions the tests assert on.
+interface MockStoreState {
+  status: string;
+  items: unknown[];
+  header: typeof mockHeader | null;
+  [action: string]: unknown;
+}
+
+const mockStoreState: MockStoreState = {
   status: 'locked',
   items: [],
   header: null,
@@ -218,6 +230,21 @@ describe('VaultProvider', () => {
     expect(mockStoreState.loadHeader).toHaveBeenCalled();
   });
 
+  it('migrates iOS keychain items to device-only before reading PIN state (audit L3)', async () => {
+    mockStorage.isVaultSetupComplete.mockResolvedValue(true);
+    mockStorage.loadVaultHeader.mockResolvedValue('AQID');
+
+    const { result } = await renderHook(() => useVault(), { wrapper });
+    await act(async () => {
+      await result.current.initialize();
+    });
+
+    expect(mockStorage.migrateKeychainAccessibility).toHaveBeenCalledTimes(1);
+    expect(mockStorage.migrateKeychainAccessibility.mock.invocationCallOrder[0]).toBeLessThan(
+      mockStorage.loadPinData.mock.invocationCallOrder[0],
+    );
+  });
+
   it('transitions to needs_setup when header is missing despite flag', async () => {
     mockStorage.isVaultSetupComplete.mockResolvedValue(true);
     mockStorage.loadVaultHeader.mockResolvedValue(null);
@@ -298,7 +325,8 @@ describe('VaultProvider', () => {
         password: 'pass',
         tags: [],
         favorite: false,
-      } as any);
+        passwordHistory: [],
+      });
     });
 
     expect(id).toBe('test-uuid');
@@ -509,7 +537,7 @@ describe('VaultProvider', () => {
 
       await act(async () => {
         await result.current.setupVault('password');
-        await result.current.saveSyncConfig({ provider: 'none' } as any);
+        await result.current.saveSyncConfig({ provider: 'none' });
       });
 
       await act(() => {

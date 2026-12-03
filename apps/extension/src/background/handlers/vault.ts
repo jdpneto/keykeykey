@@ -11,15 +11,22 @@ import {
   ARGON2_PRESETS,
   unlockVault,
 } from '@keykeykey/core/crypto';
+import type { VaultHeader } from '@keykeykey/core/crypto';
 import { toBase64, fromBase64 } from '@keykeykey/core/utils';
-import { unwrapDekWithPin } from '@keykeykey/core/pin';
+import { unwrapDekWithPin, dekFingerprint, MAX_PIN_ATTEMPTS } from '@keykeykey/core/pin';
 import {
   saveVaultHeader,
   loadEncryptedItems,
   deleteEncryptedItem,
   loadPinData,
+  savePinData,
   updatePinAttempts,
   clearPinData,
+  withPinLock,
+  isPinEnabled,
+  setPinEnabled,
+  isPinReentryDismissed,
+  clearPinReentryDismissed,
   clearSyncConfig,
   clearSyncConfigEncrypted,
 } from '../storage.js';
@@ -40,8 +47,18 @@ export async function getStatus(
     : state.status === 'unlocked'
       ? 'unlocked'
       : 'locked';
-  const hasPIN = (await loadPinData()) !== null;
-  return { status, hasPIN, itemCount: state.items.length };
+  const pinData = await loadPinData();
+  const hasPIN = pinData !== null;
+  const pinNeedsReentry = !hasPIN && status !== 'needs_setup' && (await isPinEnabled());
+  const promptPinReentry = pinNeedsReentry && !(await isPinReentryDismissed());
+  return {
+    status,
+    hasPIN,
+    pinLength: pinData?.pinLength ?? null,
+    pinNeedsReentry,
+    promptPinReentry,
+    itemCount: state.items.length,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -98,6 +115,7 @@ export async function unlock(
     const encryptedItems = Object.values(encItemMap).map(fromBase64);
 
     await ctx.store.getState().unlock(msg.password, encryptedItems);
+    await dropStalePin(ctx);
     ctx.startAutoLock();
 
     // Initialize sync after unlock
@@ -121,49 +139,117 @@ export async function unlock(
 export async function unlockPin(
   msg: { type: 'UNLOCK_PIN'; pin: string },
   ctx: HandlerContext,
+  sender?: unknown,
 ): Promise<unknown> {
+  const rejected = rejectIfExternal(sender);
+  if (rejected) return rejected;
+  // One PIN attempt at a time, so parallel guesses cannot share a counter.
+  return withPinLock(() => unlockPinSerialized(msg.pin, ctx));
+}
+
+const PIN_LOCKED_OUT = { error: 'PIN locked out. Use master password.' };
+const PIN_OUT_OF_DATE = { error: 'PIN is out of date. Use your master password.' };
+
+async function unlockPinSerialized(pin: string, ctx: HandlerContext): Promise<unknown> {
   const pinData = await loadPinData();
   if (!pinData) {
-    return { error: 'No PIN configured' };
+    // The wrapped DEK lives in storage.session, so it is gone after a browser
+    // restart or a lockout.
+    return { error: 'PIN unlock is not available. Use your master password.' };
+  }
+  if (!ctx.headerBase64) {
+    return { error: 'No vault found' };
+  }
+  if (pinData.attemptsRemaining <= 0) {
+    // Left at 0 by an unlock that was cut off mid-KDF.
+    await clearPinData();
+    return PIN_LOCKED_OUT;
   }
 
+  // Take the attempt before the slow KDF, so a guess still counts if the
+  // service worker is stopped while Argon2id runs. Given back below unless
+  // the PIN turns out to be wrong.
+  const remaining = pinData.attemptsRemaining - 1;
+  await savePinData({ ...pinData, attemptsRemaining: remaining });
+
+  let dek: Uint8Array | null;
   try {
-    const pinDataCore = {
-      wrappedDEK: fromBase64(pinData.pinHash),
+    dek = await unwrapDekWithPin(pin, {
+      wrappedDEK: fromBase64(pinData.wrappedDEK),
       salt: fromBase64(pinData.salt),
-    };
-    const dek = await unwrapDekWithPin(msg.pin, pinDataCore);
-    if (!dek) throw new Error('Wrong PIN');
-
-    // Load header and encrypted items
-    if (!ctx.headerBase64) {
-      return { error: 'No vault found' };
-    }
-    const headerBytes = fromBase64(ctx.headerBase64);
-    const header = deserializeVaultHeader(headerBytes);
-    ctx.store.getState().loadHeader(header);
-
-    const encItemMap = await loadEncryptedItems();
-    const encryptedItems = Object.values(encItemMap).map(fromBase64);
-
-    // Unlock store with recovered DEK
-    ctx.store.getState().unlockWithDEK(dek, encryptedItems);
-
-    ctx.startAutoLock();
-
-    // Initialize sync after PIN unlock
-    const lc = ctx.initLifecycle(ctx.syncableStore, () => ctx.store.getState().header ?? null);
-    await lc.initAfterUnlock();
-
-    return { success: true };
+    });
   } catch {
-    const remaining = pinData.attemptsRemaining - 1;
-    await updatePinAttempts(remaining);
+    dek = null;
+  }
+
+  if (!dek) {
     if (remaining <= 0) {
-      return { error: 'PIN locked out. Use master password.' };
+      await clearPinData();
+      return PIN_LOCKED_OUT;
     }
     return { error: `Wrong PIN. ${remaining} attempts remaining.` };
   }
+
+  let header: VaultHeader;
+  try {
+    header = deserializeVaultHeader(fromBase64(ctx.headerBase64));
+  } catch (err) {
+    // Not a wrong PIN (the tag verified), so give the attempt back.
+    dek.fill(0);
+    await updatePinAttempts(pinData.attemptsRemaining);
+    return { error: err instanceof Error ? err.message : 'PIN unlock failed' };
+  }
+
+  // The PIN wraps the DEK of the vault it was set on. If sync has since
+  // replaced that vault, unlocking with the old DEK would show an empty vault
+  // and encrypt new items with a key the vault no longer uses.
+  if (pinData.vaultId !== header.vaultId || pinData.dekFingerprint !== dekFingerprint(dek)) {
+    dek.fill(0);
+    // pin_enabled stays set, so the user is asked to re-enter the PIN.
+    await clearPinData();
+    return PIN_OUT_OF_DATE;
+  }
+
+  try {
+    ctx.store.getState().loadHeader(header);
+    const encItemMap = await loadEncryptedItems();
+    const encryptedItems = Object.values(encItemMap).map(fromBase64);
+    ctx.store.getState().unlockWithDEK(dek, encryptedItems);
+  } catch (err) {
+    dek.fill(0);
+    await updatePinAttempts(pinData.attemptsRemaining);
+    return { error: err instanceof Error ? err.message : 'PIN unlock failed' };
+  }
+
+  // A correct PIN resets the counter.
+  await updatePinAttempts(MAX_PIN_ATTEMPTS);
+
+  ctx.startAutoLock();
+
+  // Initialize sync after PIN unlock
+  const lc = ctx.initLifecycle(ctx.syncableStore, () => ctx.store.getState().header ?? null);
+  await lc.initAfterUnlock();
+
+  return { success: true };
+}
+
+/**
+ * After a master-password unlock the real DEK is known: drop a session PIN
+ * that wraps a different one (or belongs to another vault), so the user is
+ * asked to set it again instead of hitting "out of date" at the next unlock.
+ */
+async function dropStalePin(ctx: HandlerContext): Promise<void> {
+  await withPinLock(async () => {
+    const pinData = await loadPinData();
+    if (!pinData) return;
+    const state = ctx.store.getState();
+    if (
+      pinData.vaultId !== state.header?.vaultId ||
+      pinData.dekFingerprint !== dekFingerprint(state.getDEK())
+    ) {
+      await clearPinData();
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +315,8 @@ export async function resetVault(
   }
   await saveVaultHeader('');
   await clearPinData();
+  await setPinEnabled(false);
+  await clearPinReentryDismissed();
   await clearSyncConfig();
   await clearSyncConfigEncrypted();
   await browser.storage.local.remove('last_connected_provider');

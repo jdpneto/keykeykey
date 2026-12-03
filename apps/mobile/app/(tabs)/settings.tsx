@@ -369,7 +369,9 @@ export default function SettingsScreen() {
         <View style={[styles.section, { borderColor: t.colors.border }]}>
           <Text style={[styles.sectionTitle, { color: t.colors.textSecondary }]}>ABOUT</Text>
           <SettingRow icon="information-circle-outline" label="Version" subtitle="0.0.1" disabled />
-          {Platform.OS === 'ios' && (
+          {/* Keychain debug tools: they list the shared keychain layout and
+              write probe items, so they are development-only (audit L15). */}
+          {Platform.OS === 'ios' && __DEV__ && (
             <>
               <SettingRow
                 icon="bug-outline"
@@ -519,7 +521,7 @@ export default function SettingsScreen() {
 
           <View style={styles.modalContent}>
             <Text style={[styles.modalSubtitle, { color: t.colors.textSecondary }]}>
-              Choose a 4–8 digit PIN for quick unlock. Avoid simple patterns like 1234 or 0000.
+              Choose a 6–8 digit PIN for quick unlock. Avoid simple patterns like 123456 or 000000.
             </Text>
 
             {pinError ? (

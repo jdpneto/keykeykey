@@ -1,11 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
 import { setupPin, unwrapDekWithPin } from '../pin-unlock.js';
-import { validatePin } from '../pin-validation.js';
+import { validatePin, PIN_MIN_LENGTH, PIN_MAX_LENGTH } from '../pin-validation.js';
 
-// Generate valid PINs: 4-8 digits, not all same, not sequential
+// Generate valid new PINs: 6-8 digits, not all same, not sequential
 const validPinArb = fc
-  .integer({ min: 4, max: 8 })
+  .integer({ min: PIN_MIN_LENGTH, max: PIN_MAX_LENGTH })
   .chain((len) =>
     fc.string({ minLength: len, maxLength: len, unit: fc.constantFrom(...'0123456789'.split('')) }),
   )

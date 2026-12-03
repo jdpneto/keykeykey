@@ -1,15 +1,16 @@
 import React from 'react';
 import { Alert } from 'react-native';
-import { render, fireEvent, waitFor } from '@testing-library/react-native';
+import { render, fireEvent } from '@testing-library/react-native';
 import SyncSettingsScreen from '../../app/settings/sync';
 import type { SyncSettingsState, SyncSettingsDriver } from '@keykeykey/ui';
+import type { SyncConfig, VaultMismatchInfo } from '@keykeykey/core/sync';
 
 jest.mock('react-native', () => {
   const RN = jest.requireActual('react-native');
   const React = require('react');
   RN.useColorScheme = jest.fn(() => 'light');
   // Modal doesn't render through the portal in Jest; render children inline when visible.
-  RN.Modal = ({ children, visible }: any) =>
+  RN.Modal = ({ children, visible }: { children?: React.ReactNode; visible?: boolean }) =>
     visible ? React.createElement(RN.View, null, children) : null;
   return RN;
 });
@@ -23,7 +24,7 @@ jest.mock('expo-router', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 const mockSaveSyncConfig = jest.fn().mockResolvedValue(undefined);
@@ -37,8 +38,8 @@ const mockReplaceRemoteVault = jest.fn().mockResolvedValue({ success: true });
 const mockMergeRemoteVault = jest.fn().mockResolvedValue({ success: true });
 const mockReplaceLocalVault = jest.fn().mockResolvedValue({ success: true });
 const mockGetMismatchInfoNow = jest.fn(() => mockVaultMismatchInfo);
-let mockSyncConfig: any = null;
-let mockVaultMismatchInfo: any = null;
+let mockSyncConfig: SyncConfig | null = null;
+let mockVaultMismatchInfo: VaultMismatchInfo | null = null;
 
 jest.mock('../../lib/vault-context', () => ({
   useVault: () => ({

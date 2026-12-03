@@ -12,7 +12,7 @@ test.describe('PIN Unlock @pin', () => {
     // Manual verification steps:
     // a) Launch the desktop app: pnpm --filter @keykeykey/desktop dev
     // b) Create a vault or unlock with master password
-    // c) Go to Settings -> Enable PIN, enter a 4-digit PIN
+    // c) Go to Settings -> Enable PIN, enter a 6-8 digit PIN
     // d) Lock the vault (sidebar Lock button)
     // e) On the unlock screen, click "Use PIN", enter the PIN
     // f) Verify the vault list is visible

@@ -7,7 +7,7 @@ KeyKeyKey browser extension for Chrome, Firefox, and Safari. Built with Vite, Re
 - Popup UI for vault management (setup, unlock, credential CRUD, search, generator)
 - Background service worker for DEK lifecycle, auto-locking, and sync
 - Cloud sync via WebDAV
-- PIN unlock as a fast alternative to master password
+- PIN unlock (6–8 digits) as a fast alternative to the master password. The PIN-wrapped key lives in `storage.session` (memory only), so PIN unlock lasts until the browser closes; after a restart the popup asks for the PIN again once you unlock with the master password. The PIN is tied to the vault it was set on: if sync replaces the local vault, PIN unlock is turned off until you set the PIN again. Five wrong PINs clear it for the session
 - Content scripts for autofill injection into login forms (sub-project #2)
 - Encrypted local storage via `browser.storage.local`
 - Cross-browser: Chrome, Firefox, Safari via `webextension-polyfill`. Firefox

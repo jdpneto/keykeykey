@@ -7,9 +7,19 @@ import browser from 'webextension-polyfill';
 import { generatePassword, calculateEntropy } from '@keykeykey/core';
 import type { PasswordGeneratorOptions } from '@keykeykey/core';
 import { toBase64 } from '@keykeykey/core/utils';
-import { setupPin } from '@keykeykey/core/pin';
-import { loadSettings, saveSettings, savePinData, clearPinData } from '../storage.js';
+import { setupPin, validatePin, dekFingerprint, MAX_PIN_ATTEMPTS } from '@keykeykey/core/pin';
+import {
+  loadSettings,
+  saveSettings,
+  savePinData,
+  clearPinData,
+  setPinEnabled,
+  dismissPinReentry as dismissPinReentryInStorage,
+  clearPinReentryDismissed,
+  withPinLock,
+} from '../storage.js';
 import type { HandlerContext } from '../context.js';
+import { rejectIfExternal } from './sender-guard.js';
 import type { Settings } from '../../lib/messages.js';
 
 // ---------------------------------------------------------------------------
@@ -45,22 +55,44 @@ export async function updateSettings(
 
 // ---------------------------------------------------------------------------
 // SET_PIN
+//
+// The PIN-wrapped DEK goes to storage.session (memory only), so PIN unlock
+// lasts until the browser closes. `pin_enabled` (non-secret, storage.local)
+// remembers that the user wants PIN unlock, so the popup can ask for the PIN
+// again after the next master-password unlock.
 // ---------------------------------------------------------------------------
 
 export async function setPin(
   msg: { type: 'SET_PIN'; pin: string },
   ctx: HandlerContext,
+  sender?: unknown,
 ): Promise<unknown> {
+  const rejected = rejectIfExternal(sender);
+  if (rejected) return rejected;
   if (ctx.store.getState().status !== 'unlocked') {
     return { error: 'Vault must be unlocked to set PIN' };
   }
-  const dek = ctx.store.getState().getDEK();
+  const validation = validatePin(msg.pin);
+  if (!validation.valid) {
+    return { error: validation.error ?? 'Invalid PIN' };
+  }
+  const { header, getDEK } = ctx.store.getState();
+  if (!header) return { error: 'Vault must be unlocked to set PIN' };
+  const dek = getDEK();
   const { wrappedDEK, salt } = await setupPin(msg.pin, dek);
-  await savePinData({
-    pinHash: toBase64(wrappedDEK),
-    salt: toBase64(salt),
-    attemptsRemaining: 5,
-  });
+  await withPinLock(() =>
+    savePinData({
+      wrappedDEK: toBase64(wrappedDEK),
+      salt: toBase64(salt),
+      attemptsRemaining: MAX_PIN_ATTEMPTS,
+      pinLength: msg.pin.length,
+      // Bind the PIN to this vault and DEK (checked by UNLOCK_PIN).
+      vaultId: header.vaultId,
+      dekFingerprint: dekFingerprint(dek),
+    }),
+  );
+  await setPinEnabled(true);
+  await clearPinReentryDismissed();
   return { ok: true };
 }
 
@@ -71,8 +103,29 @@ export async function setPin(
 export async function removePin(
   _msg: { type: 'REMOVE_PIN' },
   _ctx: HandlerContext,
+  sender?: unknown,
 ): Promise<unknown> {
-  await clearPinData();
+  const rejected = rejectIfExternal(sender);
+  if (rejected) return rejected;
+  await withPinLock(clearPinData);
+  await setPinEnabled(false);
+  await clearPinReentryDismissed();
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// DISMISS_PIN_REENTRY — "Not now" on the re-enter-PIN prompt. Lasts for this
+// browser session; PIN unlock stays turned on.
+// ---------------------------------------------------------------------------
+
+export async function dismissPinReentry(
+  _msg: { type: 'DISMISS_PIN_REENTRY' },
+  _ctx: HandlerContext,
+  sender?: unknown,
+): Promise<unknown> {
+  const rejected = rejectIfExternal(sender);
+  if (rejected) return rejected;
+  await dismissPinReentryInStorage();
   return { ok: true };
 }
 

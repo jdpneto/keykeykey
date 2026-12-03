@@ -26,6 +26,7 @@ import { createDesktopBiometricAdapter } from './desktop-biometric-adapter';
 import type { SyncConfig, VaultMismatchInfo, RestoreProgressEvent } from '@keykeykey/core/sync';
 import { SyncLifecycle } from '@keykeykey/core/sync';
 import { createDesktopPlatformStorage, clearSyncConfigData } from './sync';
+import { getSyncUrlPrefixError } from './fetch-proxy';
 import {
   saveVaultHeader,
   loadVaultHeader,
@@ -410,7 +411,12 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     if (!lifecycle) return { lastSynced: null, error: 'No sync engine' };
     const result = await lifecycle.triggerSync();
     if (result.lastSynced) setLastSynced(result.lastSynced);
-    return result;
+    // Without an engine, core only says "No sync engine": initAfterUnlock
+    // logs why it could not create one. A WebDAV URL refused by the Rust
+    // proxy (e.g. a private IPv6 literal such as https://[fd00::10]/) is a
+    // cause the user can fix, so name it.
+    const prefixError = result.error && !lifecycle.engine ? getSyncUrlPrefixError() : null;
+    return prefixError ? { ...result, error: prefixError } : result;
   }, []);
 
   const clearVaultMismatch = useCallback(async () => {

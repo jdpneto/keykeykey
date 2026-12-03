@@ -7,20 +7,38 @@ import { DEFAULT_SYNC_CONFIG } from '../config/schema.js';
 import { encryptSyncConfig } from '../config/encryption.js';
 import { randomBytes } from '@noble/hashes/utils.js';
 import { createVaultHeader, serializeVaultHeader } from '../../crypto/vault-header.js';
-import type { VaultHeader } from '../../crypto/vault-header.js';
+import type { VaultHeader, CreateVaultResult } from '../../crypto/vault-header.js';
 import { encrypt } from '../../crypto/encryption.js';
 import type { VaultItem } from '../../models/vault-item.js';
 import { MemoryAdapter } from '../adapters/memory-adapter.js';
-import { encryptVaultBlob } from '../blob/vault-blob.js';
+import { encryptVaultBlob, decryptVaultBlob, readPreambleFromBlob } from '../blob/vault-blob.js';
 import { generateSyncSalt, deriveMEK } from '../blob/mek.js';
-import { generateRecoveryKey } from '../../crypto/recovery.js';
 import type { SyncManifest } from '../core/types.js';
 import type { RestoreProgressEvent } from './restore.js';
 import { hashEncryptedItem } from '../core/item-hash.js';
 
-// Lightweight Argon2 params for tests
-const TEST_PARAMS = { t: 1, m: 8192, p: 1, dkLen: 32 };
+// Fast params for the local test vault — its header is never deserialized here.
+const LOCAL_PARAMS = { t: 1, m: 8192, p: 1, dkLen: 32 };
+// Remote blobs go through restore, which validates the preamble and header
+// params, so they use the shipped preset (= the Argon2 floor). Argon2 at that
+// cost is slow in pure JS, so one remote vault and one MEK are shared by all tests.
+const REMOTE_PARAMS = { t: 2, m: 19_456, p: 1, dkLen: 32 };
 const TEST_PASSWORD = 'test-password-123';
+
+let remoteVault: Promise<CreateVaultResult> | null = null;
+function sharedRemoteVault(): Promise<CreateVaultResult> {
+  remoteVault ??= createVaultHeader(TEST_PASSWORD, randomBytes(16), REMOTE_PARAMS);
+  return remoteVault;
+}
+
+let remoteMek: Promise<{ salt: Uint8Array; mek: Uint8Array }> | null = null;
+function sharedRemoteMek(): Promise<{ salt: Uint8Array; mek: Uint8Array }> {
+  remoteMek ??= (async () => {
+    const salt = generateSyncSalt();
+    return { salt, mek: await deriveMEK(TEST_PASSWORD, salt, REMOTE_PARAMS) };
+  })();
+  return remoteMek;
+}
 
 function createMockStorage(): PlatformStorage {
   const files = new Map<string, Uint8Array>();
@@ -69,7 +87,7 @@ async function createTestVaultStore(): Promise<{
   dek: Uint8Array;
 }> {
   const recoveryKey = randomBytes(32);
-  const { header, dek } = await createVaultHeader(TEST_PASSWORD, recoveryKey, TEST_PARAMS);
+  const { header, dek } = await createVaultHeader(TEST_PASSWORD, recoveryKey, LOCAL_PARAMS);
   const items: VaultItem[] = [];
 
   const store = {
@@ -449,11 +467,7 @@ describe('SyncLifecycle', () => {
       {
         // Seed the remote with one item under the same master password, so
         // mergeVaults has something to merge rather than falling through.
-        const { header: remoteHeader, dek: remoteDek } = await createVaultHeader(
-          TEST_PASSWORD,
-          randomBytes(32),
-          TEST_PARAMS,
-        );
+        const { header: remoteHeader, dek: remoteDek } = await sharedRemoteVault();
         const remoteHeaderBytes = serializeVaultHeader(remoteHeader);
         const now = new Date().toISOString();
         const remoteItem: VaultItem = {
@@ -478,10 +492,9 @@ describe('SyncLifecycle', () => {
             [remoteItem.id]: { updatedAt: now, hash: hashEncryptedItem(enc) },
           },
         };
-        const salt = generateSyncSalt();
-        const mek = await deriveMEK(TEST_PASSWORD, salt, TEST_PARAMS);
+        const { salt, mek } = await sharedRemoteMek();
         await adapter.writeVaultBlob(
-          encryptVaultBlob(manifest, remoteHeaderBytes, mek, salt, TEST_PARAMS),
+          encryptVaultBlob(manifest, remoteHeaderBytes, mek, salt, REMOTE_PARAMS),
         );
 
         // Local has one item too.
@@ -517,12 +530,7 @@ describe('SyncLifecycle', () => {
       async () => {
         const { store, header } = await createTestVaultStore();
         const adapter = new MemoryAdapter();
-        const recoveryKey = generateRecoveryKey();
-        const { header: cloudHeader, dek: cloudDek } = await createVaultHeader(
-          TEST_PASSWORD,
-          recoveryKey.raw,
-          TEST_PARAMS,
-        );
+        const { header: cloudHeader, dek: cloudDek } = await sharedRemoteVault();
         const headerBytes = serializeVaultHeader(cloudHeader);
         const now = new Date().toISOString();
         const itemId = '00000000-0000-4000-a000-000000000099';
@@ -548,10 +556,9 @@ describe('SyncLifecycle', () => {
             [itemId]: { updatedAt: now, hash: hashEncryptedItem(new Uint8Array([1, 2, 3])) },
           },
         };
-        const syncSalt = generateSyncSalt();
-        const mek = await deriveMEK(TEST_PASSWORD, syncSalt, TEST_PARAMS);
+        const { salt: syncSalt, mek } = await sharedRemoteMek();
         await adapter.writeVaultBlob(
-          encryptVaultBlob(manifest, headerBytes, mek, syncSalt, TEST_PARAMS),
+          encryptVaultBlob(manifest, headerBytes, mek, syncSalt, REMOTE_PARAMS),
         );
 
         const factoryModule = await import('../config/factory.js');
@@ -595,12 +602,7 @@ describe('SyncLifecycle', () => {
       async () => {
         const { store, header } = await createTestVaultStore();
         const adapter = new MemoryAdapter();
-        const recoveryKey = generateRecoveryKey();
-        const { header: cloudHeader } = await createVaultHeader(
-          TEST_PASSWORD,
-          recoveryKey.raw,
-          TEST_PARAMS,
-        );
+        const { header: cloudHeader } = await sharedRemoteVault();
         const headerBytes = serializeVaultHeader(cloudHeader);
         const now = new Date().toISOString();
         const missingItemId = '00000000-0000-4000-a000-000000000098';
@@ -612,10 +614,9 @@ describe('SyncLifecycle', () => {
             [missingItemId]: { updatedAt: now, hash: 'deadbeef' },
           },
         };
-        const syncSalt = generateSyncSalt();
-        const mek = await deriveMEK(TEST_PASSWORD, syncSalt, TEST_PARAMS);
+        const { salt: syncSalt, mek } = await sharedRemoteMek();
         await adapter.writeVaultBlob(
-          encryptVaultBlob(manifest, headerBytes, mek, syncSalt, TEST_PARAMS),
+          encryptVaultBlob(manifest, headerBytes, mek, syncSalt, REMOTE_PARAMS),
         );
 
         const factoryModule = await import('../config/factory.js');
@@ -658,12 +659,7 @@ describe('SyncLifecycle', () => {
 
       // Build a MemoryAdapter with a valid encrypted vault
       const adapter = new MemoryAdapter();
-      const recoveryKey = generateRecoveryKey();
-      const { header: cloudHeader, dek: cloudDek } = await createVaultHeader(
-        TEST_PASSWORD,
-        recoveryKey.raw,
-        TEST_PARAMS,
-      );
+      const { header: cloudHeader, dek: cloudDek } = await sharedRemoteVault();
       const headerBytes = serializeVaultHeader(cloudHeader);
 
       // Create two valid VaultItem objects
@@ -710,9 +706,8 @@ describe('SyncLifecycle', () => {
           [itemId2]: { updatedAt: now, hash: hashEncryptedItem(enc2) },
         },
       };
-      const syncSalt = generateSyncSalt();
-      const mek = await deriveMEK(TEST_PASSWORD, syncSalt, TEST_PARAMS);
-      const blobData = encryptVaultBlob(manifest, headerBytes, mek, syncSalt, TEST_PARAMS);
+      const { salt: syncSalt, mek } = await sharedRemoteMek();
+      const blobData = encryptVaultBlob(manifest, headerBytes, mek, syncSalt, REMOTE_PARAMS);
       await adapter.writeVaultBlob(blobData);
 
       // Mock createAdapterFromConfig to return our adapter
@@ -760,5 +755,326 @@ describe('SyncLifecycle', () => {
 
       spy.mockRestore();
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Restore / replace-local must validate every remote item before touching
+  // local storage (PQC audit L7). One corrupt or schema-drifted remote item
+  // used to abort the restore *after* deleteAllItems() had already wiped the
+  // local vault.
+  // ---------------------------------------------------------------------------
+
+  describe('restore never touches local data when a remote item is invalid', () => {
+    const now = '2026-12-01T00:00:00.000Z';
+
+    function credential(id: string, name: string): VaultItem {
+      return {
+        id,
+        type: 'credential',
+        name,
+        tags: [],
+        createdAt: now,
+        updatedAt: now,
+        favorite: false,
+        username: 'u',
+        password: 'p',
+        passwordHistory: [],
+      };
+    }
+
+    /** Stateful storage: lets us assert the local vault is byte-for-byte intact. */
+    function createStatefulStorage(): PlatformStorage & {
+      items: Map<string, string>;
+      header: () => string | null;
+    } {
+      const items = new Map<string, string>();
+      let headerB64: string | null = 'LOCAL-HEADER';
+      let setupComplete = true;
+      let syncConfig: Uint8Array | null = null;
+      return {
+        items,
+        header: () => headerB64,
+        loadSyncConfigFile: vi.fn(async () => syncConfig),
+        saveSyncConfigFile: vi.fn(async (d: Uint8Array) => {
+          syncConfig = d;
+        }),
+        deleteSyncConfigFile: vi.fn(async () => {
+          syncConfig = null;
+        }),
+        saveEncryptedItem: vi.fn(async (id: string, _t: string, b64: string) => {
+          items.set(id, b64);
+        }),
+        loadAllEncryptedItems: vi.fn(async () =>
+          [...items].map(([id, encrypted_data]) => ({ id, encrypted_data })),
+        ),
+        deleteAllItems: vi.fn(async () => {
+          items.clear();
+        }),
+        saveVaultHeader: vi.fn(async (b64: string) => {
+          headerB64 = b64;
+        }),
+        loadVaultHeader: vi.fn(async () => headerB64),
+        setVaultSetupComplete: vi.fn(async (c: boolean) => {
+          setupComplete = c;
+          void setupComplete;
+        }),
+        setSyncUrlPrefix: vi.fn(async () => {}),
+      };
+    }
+
+    /**
+     * Seed the remote with a valid vault blob whose manifest lists every
+     * entry with a *correct* hash — so the download-time integrity check
+     * passes and only decryption / validation can catch the bad entry.
+     */
+    async function seedRemote(
+      adapter: MemoryAdapter,
+      build: (dek: Uint8Array) => Array<{ id: string; bytes: Uint8Array }>,
+    ): Promise<void> {
+      const { header: cloudHeader, dek: cloudDek } = await sharedRemoteVault();
+      const manifest: SyncManifest = { version: 2, lastModified: now, items: {} };
+      for (const { id, bytes } of build(cloudDek)) {
+        await adapter.writeItem(id, bytes);
+        manifest.items[id] = { updatedAt: now, hash: hashEncryptedItem(bytes) };
+      }
+      const { salt, mek } = await sharedRemoteMek();
+      await adapter.writeVaultBlob(
+        encryptVaultBlob(manifest, serializeVaultHeader(cloudHeader), mek, salt, REMOTE_PARAMS),
+      );
+    }
+
+    const enc = (value: unknown, key: Uint8Array) =>
+      encrypt(new TextEncoder().encode(JSON.stringify(value)), key);
+
+    const GOOD_1 = '00000000-0000-4000-a000-000000000101';
+    const GOOD_2 = '00000000-0000-4000-a000-000000000102';
+    const BAD = '00000000-0000-4000-a000-000000000103';
+
+    const badCases: Array<[string, (dek: Uint8Array) => Uint8Array, RegExp]> = [
+      [
+        'encrypted under a different key (undecryptable)',
+        () => enc(credential(BAD, 'x'), randomBytes(32)),
+        new RegExp(`Remote item ${BAD} could not be decrypted or validated`),
+      ],
+      [
+        'schema-drifted (decrypts but fails VaultItemSchema)',
+        (dek) => enc({ id: BAD, type: 'credential', futureField: true }, dek),
+        new RegExp(`Remote item ${BAD} could not be decrypted or validated`),
+      ],
+      [
+        'not JSON',
+        (dek) => encrypt(new TextEncoder().encode('not json {'), dek),
+        new RegExp(`Remote item ${BAD} could not be decrypted or validated`),
+      ],
+      [
+        'stored under a manifest id that does not match its authenticated id',
+        (dek) => enc(credential(GOOD_1, 'duplicate of good-1'), dek),
+        new RegExp(`Remote item ${BAD} does not match its manifest entry`),
+      ],
+    ];
+
+    async function setup() {
+      const { store, header } = await createTestVaultStore();
+      const statefulStorage = createStatefulStorage();
+      statefulStorage.items.set('local-1', 'LOCAL-ITEM-1');
+      statefulStorage.items.set('local-2', 'LOCAL-ITEM-2');
+      const adapter = new MemoryAdapter();
+      const lifecycle = new SyncLifecycle({
+        store,
+        storage: statefulStorage,
+        callbacks,
+        getHeader: () => header,
+        adapterOverrides: { adapterFactory: () => adapter },
+      });
+      return { lifecycle, adapter, statefulStorage, store };
+    }
+
+    function expectLocalUntouched(s: ReturnType<typeof createStatefulStorage>) {
+      expect(s.deleteAllItems).not.toHaveBeenCalled();
+      expect(s.saveEncryptedItem).not.toHaveBeenCalled();
+      expect(s.saveVaultHeader).not.toHaveBeenCalled();
+      expect(s.setVaultSetupComplete).not.toHaveBeenCalled();
+      expect(s.saveSyncConfigFile).not.toHaveBeenCalled();
+      expect(s.header()).toBe('LOCAL-HEADER');
+      expect([...s.items]).toEqual([
+        ['local-1', 'LOCAL-ITEM-1'],
+        ['local-2', 'LOCAL-ITEM-2'],
+      ]);
+    }
+
+    const config: SyncConfig = {
+      provider: 'webdav',
+      webdav: { url: 'https://example.com/dav', username: 'u', password: 'p' },
+    };
+
+    it.each(badCases)(
+      'restoreFromCloud aborts with local vault intact when a remote item is %s',
+      { timeout: 30_000 },
+      async (_label, makeBad, expectedError) => {
+        const { lifecycle, adapter, statefulStorage } = await setup();
+        await seedRemote(adapter, (dek) => [
+          { id: GOOD_1, bytes: enc(credential(GOOD_1, 'one'), dek) },
+          { id: BAD, bytes: makeBad(dek) },
+          { id: GOOD_2, bytes: enc(credential(GOOD_2, 'two'), dek) },
+        ]);
+
+        const result = await lifecycle.restoreFromCloud(config, TEST_PASSWORD);
+
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(expectedError);
+        expectLocalUntouched(statefulStorage);
+        expect(callbacks.onConfigChanged).not.toHaveBeenCalled();
+      },
+    );
+
+    it(
+      'replaceLocal aborts with local vault intact when a remote item is corrupt',
+      { timeout: 30_000 },
+      async () => {
+        const { lifecycle, adapter, statefulStorage } = await setup();
+        // Configure sync without writing through the stateful storage's
+        // sync-config spy (saveConfig persists the config).
+        await lifecycle.saveConfig({ ...config, masterPassword: TEST_PASSWORD });
+        vi.mocked(statefulStorage.saveSyncConfigFile).mockClear();
+        vi.mocked(callbacks.onConfigChanged).mockClear();
+
+        await seedRemote(adapter, (dek) => [
+          { id: GOOD_1, bytes: enc(credential(GOOD_1, 'one'), dek) },
+          { id: BAD, bytes: enc(credential(BAD, 'bad'), randomBytes(32)) },
+        ]);
+
+        const result = await lifecycle.replaceLocal();
+
+        expect(result.success).toBe(false);
+        expectLocalUntouched(statefulStorage);
+        expect(callbacks.onMismatchCleared).not.toHaveBeenCalled();
+      },
+    );
+
+    it(
+      'mergeVaults aborts without touching local storage or the store when a remote item is corrupt',
+      { timeout: 30_000 },
+      async () => {
+        const { lifecycle, adapter, statefulStorage, store } = await setup();
+        await lifecycle.saveConfig({ ...config, masterPassword: TEST_PASSWORD });
+        vi.mocked(statefulStorage.saveSyncConfigFile).mockClear();
+        const localItem = credential('00000000-0000-4000-a000-000000000200', 'local');
+        store.setState({ items: [localItem] });
+
+        await seedRemote(adapter, (dek) => [
+          { id: GOOD_1, bytes: enc(credential(GOOD_1, 'one'), dek) },
+          { id: BAD, bytes: enc({ id: BAD, nonsense: 1 }, dek) },
+        ]);
+
+        const engineBefore = lifecycle.engine;
+        expect(engineBefore).not.toBeNull();
+
+        const result = await lifecycle.mergeVaults();
+
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(new RegExp(`Remote item ${BAD}`));
+        expectLocalUntouched(statefulStorage);
+        expect(store.getState().items).toEqual([localItem]);
+        // Validation failed before anything was mutated, so the running engine
+        // must be left alone — not torn down, silently stopping background sync.
+        expect(lifecycle.engine).toBe(engineBefore);
+      },
+    );
+
+    it(
+      'mergeVaults restarts background sync when it fails after tearing the engine down',
+      { timeout: 30_000 },
+      async () => {
+        const { lifecycle, adapter, statefulStorage } = await setup();
+        await lifecycle.saveConfig({ ...config, masterPassword: TEST_PASSWORD });
+        const engineBefore = lifecycle.engine;
+        expect(engineBefore).not.toBeNull();
+
+        await seedRemote(adapter, (dek) => [
+          { id: GOOD_1, bytes: enc(credential(GOOD_1, 'one'), dek) },
+        ]);
+        // Fails during persistence, i.e. after the old engine was torn down.
+        vi.mocked(statefulStorage.deleteAllItems).mockRejectedValueOnce(new Error('disk full'));
+
+        const result = await lifecycle.mergeVaults();
+
+        expect(result).toEqual({ success: false, error: 'disk full' });
+        expect(lifecycle.engine).not.toBeNull();
+        expect(lifecycle.engine).not.toBe(engineBefore);
+        lifecycle.teardown();
+      },
+    );
+
+    it(
+      'restoreFromCloud replaces the local vault once every remote item validates',
+      { timeout: 30_000 },
+      async () => {
+        const { lifecycle, adapter, statefulStorage } = await setup();
+        await seedRemote(adapter, (dek) => [
+          { id: GOOD_1, bytes: enc(credential(GOOD_1, 'one'), dek) },
+          { id: GOOD_2, bytes: enc(credential(GOOD_2, 'two'), dek) },
+        ]);
+
+        const result = await lifecycle.restoreFromCloud(config, TEST_PASSWORD);
+
+        expect(result).toEqual({ success: true, itemCount: 2 });
+        expect(new Set(statefulStorage.items.keys())).toEqual(new Set([GOOD_1, GOOD_2]));
+        expect(statefulStorage.header()).not.toBe('LOCAL-HEADER');
+        expect(statefulStorage.setVaultSetupComplete).toHaveBeenCalledWith(true);
+      },
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // The engine must label the blobs it writes with the params its MEK was
+  // actually derived with (the remote preamble's), not the local header's.
+  // ---------------------------------------------------------------------------
+
+  describe('sync engine MEK params', () => {
+    it(
+      'writes the blob preamble with the remote MEK params when they differ from the header params',
+      { timeout: 30_000 },
+      async () => {
+        const { store, header } = await createTestVaultStore(); // header uses LOCAL_PARAMS
+        const remoteParams = { t: 3, m: 19_456, p: 1, dkLen: 32 };
+        expect(remoteParams).not.toEqual(header.argon2Params);
+
+        // Remote blob written by another device with different (valid) params
+        // and no vaultId, so the engine proceeds to sync and rewrite it.
+        const adapter = new MemoryAdapter();
+        const remoteSalt = generateSyncSalt();
+        const remoteMek = await deriveMEK(TEST_PASSWORD, remoteSalt, remoteParams);
+        const manifest: SyncManifest = { version: 2, lastModified: '', items: {} };
+        await adapter.writeVaultBlob(
+          encryptVaultBlob(
+            manifest,
+            serializeVaultHeader(header),
+            remoteMek,
+            remoteSalt,
+            remoteParams,
+          ),
+        );
+
+        const lifecycle = new SyncLifecycle({
+          store,
+          storage,
+          callbacks,
+          getHeader: () => header,
+          adapterOverrides: { adapterFactory: () => adapter },
+        });
+        await lifecycle.saveConfig({
+          provider: 'webdav',
+          masterPassword: TEST_PASSWORD,
+          webdav: { url: 'https://example.com/dav', username: 'u', password: 'p' },
+        });
+        const synced = await lifecycle.triggerSync();
+        expect(synced.error).toBeNull();
+
+        // The rewritten blob must still be readable from its own preamble.
+        const blob = (await adapter.readVaultBlob())!;
+        expect(readPreambleFromBlob(blob).argon2Params).toEqual(remoteParams);
+        expect(() => decryptVaultBlob(blob, remoteMek)).not.toThrow();
+      },
+    );
   });
 });

@@ -3,6 +3,8 @@
  *
  * Downloads the encrypted vault blob, derives the MEK from the master password,
  * decrypts the blob, deserializes the vault header, and downloads all encrypted items.
+ * {@link decryptRemoteItems} then decrypts and validates every item; callers must
+ * run it to completion *before* replacing any local data.
  */
 
 import type { Argon2Params } from '../../crypto/constants.js';
@@ -15,6 +17,9 @@ import type { VaultBlob } from '../blob/vault-blob.js';
 import { readPreambleFromBlob, decryptVaultBlob } from '../blob/vault-blob.js';
 import { validateArgon2Params, deriveMEK } from '../blob/mek.js';
 import { pMap } from '../../utils/concurrency.js';
+import { decrypt } from '../../crypto/encryption.js';
+import { VaultItemSchema } from '../../models/vault-item.js';
+import type { VaultItem } from '../../models/vault-item.js';
 
 export interface RestoreProgressEvent {
   phase: 'downloading' | 'importing';
@@ -24,6 +29,8 @@ export interface RestoreProgressEvent {
 
 export interface RestoreFromCloudResult {
   header: VaultHeader;
+  /** Manifest ids, index-aligned with {@link encryptedItems}. */
+  itemIds: string[];
   encryptedItems: Uint8Array[];
   itemCount: number;
   syncSalt: Uint8Array;
@@ -46,24 +53,24 @@ export async function restoreFromCloud(
   // 3. Derive MEK
   const mek = await deriveMEK(masterPassword, syncSalt, argon2Params);
 
-  // 4. Decrypt vault blob (zero MEK on failure)
-  let blob: VaultBlob;
+  // Steps 4-6 can each throw (wrong password, malformed header, out-of-range
+  // header Argon2 params, missing/tampered items): zero the MEK on every exit.
   try {
-    blob = decryptVaultBlob(raw, mek);
-  } catch {
-    mek.fill(0);
-    throw new Error('Incorrect master password or incompatible vault');
-  }
+    // 4. Decrypt vault blob
+    let blob: VaultBlob;
+    try {
+      blob = decryptVaultBlob(raw, mek);
+    } catch {
+      throw new Error('Incorrect master password or incompatible vault');
+    }
 
-  // 5. Deserialize vault header
-  const headerBytes = fromBase64(blob.vaultHeader);
-  const header = deserializeVaultHeader(headerBytes);
+    // 5. Deserialize vault header (also bounds-checks its Argon2 params)
+    const header = deserializeVaultHeader(fromBase64(blob.vaultHeader));
 
-  // 6. Download all encrypted items (concurrent, capped to avoid rate limits)
-  const itemIds = Object.keys(blob.manifest.items);
-  let results: (Uint8Array | null)[];
-  try {
-    results = await pMap(
+    // 6. Download all encrypted items (concurrent, capped to avoid rate limits).
+    // Index-aligned with itemIds: a missing or hash-mismatched item throws.
+    const itemIds = Object.keys(blob.manifest.items);
+    const encryptedItems = await pMap(
       itemIds,
       async (id) => {
         const data = await adapter.readItem(id);
@@ -79,14 +86,60 @@ export async function restoreFromCloud(
         ? (completed, total) => onProgress({ phase: 'downloading', completed, total })
         : undefined,
     );
-  } catch (e) {
-    mek.fill(0);
-    throw e;
-  }
-  const encryptedItems = results.filter((d): d is Uint8Array => d !== null);
 
-  mek.fill(0); // MEK no longer needed
-  return { header, encryptedItems, itemCount: itemIds.length, syncSalt, argon2Params };
+    return { header, itemIds, encryptedItems, itemCount: itemIds.length, syncSalt, argon2Params };
+  } finally {
+    mek.fill(0);
+  }
+}
+
+/** A remote item that decrypted, parsed and matched its manifest entry. */
+export interface DecryptedRemoteItem {
+  item: VaultItem;
+  /** The original ciphertext — persist this, don't re-encrypt. */
+  encrypted: Uint8Array;
+}
+
+/**
+ * Decrypt and validate *every* item returned by {@link restoreFromCloud}.
+ *
+ * All-or-nothing: throws on the first item that fails to decrypt, parse,
+ * pass {@link VaultItemSchema}, or whose authenticated `id` differs from the
+ * manifest key it was stored under (a swapped or duplicated entry). Callers
+ * replacing local data must await this before deleting anything, so a single
+ * corrupt or schema-drifted remote item can't leave the user with an empty vault.
+ *
+ * @param dek - The remote vault's DEK (from unlocking `result.header`)
+ */
+export async function decryptRemoteItems(
+  result: Pick<RestoreFromCloudResult, 'itemIds' | 'encryptedItems'>,
+  dek: Uint8Array,
+): Promise<DecryptedRemoteItem[]> {
+  const decoder = new TextDecoder();
+  return pMap(result.encryptedItems, async (encrypted, index) => {
+    const id = result.itemIds[index];
+    const fail = (reason: string) =>
+      new Error(`Remote item ${id} could not be decrypted or validated: ${reason}`);
+    let plaintext: Uint8Array;
+    try {
+      plaintext = decrypt(encrypted, dek);
+    } catch {
+      throw fail('decryption failed');
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(decoder.decode(plaintext));
+    } catch {
+      throw fail('invalid JSON');
+    }
+    const parsed = VaultItemSchema.safeParse(json);
+    if (!parsed.success) throw fail('schema validation failed');
+    const item = parsed.data;
+    if (item.id !== id) {
+      throw new Error(`Remote item ${id} does not match its manifest entry`);
+    }
+    return { item, encrypted };
+  });
 }
 
 // ---------------------------------------------------------------------------

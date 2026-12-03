@@ -54,3 +54,11 @@ anything not listed.
    token-revoking `disconnect` in `apps/mobile/app/settings/sync.tsx`, and
    re-add `expo-auth-session` + `expo-web-browser` (`npx expo install`).
    Update the Play Data safety form before shipping.
+7. Desktop CSP (`apps/desktop/src-tauri/tauri.conf.json`, PQC audit L8):
+   `connect-src` only allows `'self'` and Tauri IPC, so every direct webview
+   `fetch` to a provider is blocked — core `exchangeAuthCode` and the
+   adapters' token refresh and API calls included. Route them through Rust
+   (as `oauth_server::revoke_oauth_token` already does for disconnect-time
+   revocation, via `apps/desktop/src/lib/oauth-revoke.ts`) rather than
+   widening the CSP. Rust-side requests are TLS 1.3-only with
+   X25519MLKEM768 preferred (`http_client.rs`).

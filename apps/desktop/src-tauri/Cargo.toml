@@ -26,12 +26,19 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 keyring-core = "1"
 argon2 = "0.6"
 base64 = "0.23"
-# rustls with the ring crypto provider and a preconfigured ClientConfig (see
-# http_client.rs): no native-tls/openssl, no aws-lc-sys C build, and server
-# certificates are trusted only via the bundled webpki-roots (Mozilla) set —
-# never the OS trust store — preserving reqwest 0.12 `rustls-tls` behaviour.
+# rustls with the aws-lc-rs crypto provider and a preconfigured ClientConfig
+# (see http_client.rs): no native-tls/openssl, and server certificates are
+# trusted only via the bundled webpki-roots (Mozilla) set — never the OS trust
+# store — preserving reqwest 0.12 `rustls-tls` behaviour.
+# aws-lc-rs (not ring) is REQUIRED: ring has no ML-KEM, so it can never
+# negotiate the hybrid post-quantum group X25519MLKEM768 (PQC audit
+# 2026-12-03, M1). The aws-lc-sys C build is the accepted cost. Keep
+# `prefer-post-quantum`: without it aws-lc-rs lists X25519MLKEM768 *last* and
+# sessions stay classical. No `tls12` feature: the client is TLS 1.3-only
+# (hybrid groups are TLS 1.3-only, audit L12); reqwest/hyper-rustls still
+# enable it transitively, so the runtime config is what enforces 1.3.
 reqwest = { version = "0.13", features = ["rustls-no-provider"], default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 webpki-roots = "1"
 url = "2"
 tokio = { version = "1", features = ["sync", "time"] }

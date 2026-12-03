@@ -66,7 +66,7 @@ jest.mock('@keykeykey/ui', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 describe('SetupScreen', () => {

@@ -8,7 +8,9 @@
  * - A version number for future schema migrations
  *
  * The DEK (Data Encryption Key) is the only key that touches vault items.
- * It is never stored in plaintext — only wrapped by KEKs.
+ * The header only ever holds it wrapped by KEKs. Quick-unlock keeps separate
+ * copies outside the header: PIN-wrapped, or as raw bytes in the OS keychain /
+ * keystore behind a biometric access control (see biometric/dek-payload.ts).
  */
 
 import { randomBytes } from '@noble/hashes/utils.js';
@@ -18,6 +20,7 @@ import { VAULT_VERSION, SALT_SIZE } from './constants.js';
 import { deriveKEK } from './kdf.js';
 import { generateDEK, wrapDEK, unwrapDEK } from './dek.js';
 import { parseRecoveryKey } from './recovery.js';
+import { validateArgon2Params } from './argon2-params.js';
 
 /** The vault header stored alongside encrypted vault data. */
 export type VaultHeader = {
@@ -137,6 +140,8 @@ export async function unlockVaultWithRecovery(
  * @param newPassword - The new master password
  * @param newParams - Optional new Argon2id parameters (defaults to current)
  * @returns Updated vault header with new master wrapping
+ * @throws {Error} If the resulting params are outside the Argon2 bounds
+ *   (prevents a silent KDF downgrade or a header that can't be unlocked)
  */
 export async function changeMasterPassword(
   header: VaultHeader,
@@ -145,6 +150,7 @@ export async function changeMasterPassword(
   newParams?: Argon2Params,
 ): Promise<VaultHeader> {
   const params = newParams ?? header.argon2Params;
+  validateArgon2Params(params);
   const newMasterSalt = randomBytes(SALT_SIZE);
   const newMasterKEK = await deriveKEK(newPassword, newMasterSalt, params);
   const newMasterWrappedDEK = wrapDEK(currentDEK, newMasterKEK);
@@ -283,7 +289,14 @@ export function serializeVaultHeader(header: VaultHeader): Uint8Array {
  * - v2: reads vaultId from the binary data
  * - v1: generates a random UUID v4 as vaultId (caller must re-persist as v2!)
  *
- * @throws {Error} If the binary data is malformed or version is unsupported
+ * The Argon2 params are bounds-checked here, before any caller can run the
+ * KDF with them: a tampered local header could otherwise hang or OOM the app
+ * at unlock (e.g. m ≈ 4 TiB). They can't *downgrade* security — the wrapped
+ * DEK implicitly authenticates them — so the floor only has to sit at or
+ * below every preset ever shipped (see argon2-params.ts).
+ *
+ * @throws {Error} If the binary data is malformed, the version is unsupported,
+ *   or the Argon2 params are out of bounds
  */
 export function deserializeVaultHeader(bytes: Uint8Array): VaultHeader {
   if (bytes.length < 1) {
@@ -342,6 +355,8 @@ export function deserializeVaultHeader(bytes: Uint8Array): VaultHeader {
   offset += 4;
   const dkLen = view.getUint32(offset, true);
   offset += 4;
+  const argon2Params: Argon2Params = { t, m, p, dkLen };
+  validateArgon2Params(argon2Params);
 
   // masterWrappedDEK
   if (offset + 2 > bytes.length) {
@@ -371,7 +386,7 @@ export function deserializeVaultHeader(bytes: Uint8Array): VaultHeader {
     vaultId,
     masterSalt,
     recoverySalt,
-    argon2Params: { t, m, p, dkLen },
+    argon2Params,
     masterWrappedDEK,
     recoveryWrappedDEK,
   };

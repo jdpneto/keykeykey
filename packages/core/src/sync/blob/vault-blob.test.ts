@@ -82,30 +82,35 @@ describe('vault-blob', () => {
     });
   });
 
-  describe('validateArgon2Params', () => {
-    it('accepts valid params', () => {
-      expect(() => validateArgon2Params(TEST_PARAMS)).not.toThrow();
-      expect(() => validateArgon2Params({ t: 10, m: 262144, p: 16, dkLen: 32 })).not.toThrow();
+  // Full bounds coverage (incl. property tests) lives in crypto/argon2-params.test.ts;
+  // this checks that the sync module re-exports the same policy.
+  describe('validateArgon2Params (re-export of the shared crypto policy)', () => {
+    const VALID: Argon2Params = { t: 2, m: 19_456, p: 1, dkLen: 32 };
+
+    it('accepts the shipped presets and the upper bounds', () => {
+      expect(() => validateArgon2Params(VALID)).not.toThrow();
+      expect(() => validateArgon2Params({ t: 3, m: 65_536, p: 4, dkLen: 32 })).not.toThrow();
+      expect(() => validateArgon2Params({ t: 10, m: 262144, p: 4, dkLen: 32 })).not.toThrow();
     });
 
     it('rejects t out of bounds', () => {
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, t: 0 })).toThrow();
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, t: 11 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, t: 1 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, t: 11 })).toThrow();
     });
 
     it('rejects m out of bounds', () => {
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, m: 8191 })).toThrow();
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, m: 262145 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, m: 19_455 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, m: 262145 })).toThrow();
     });
 
     it('rejects p out of bounds', () => {
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, p: 0 })).toThrow();
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, p: 17 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, p: 0 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, p: 5 })).toThrow();
     });
 
     it('rejects dkLen !== 32', () => {
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, dkLen: 16 })).toThrow();
-      expect(() => validateArgon2Params({ ...TEST_PARAMS, dkLen: 64 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, dkLen: 16 })).toThrow();
+      expect(() => validateArgon2Params({ ...VALID, dkLen: 64 })).toThrow();
     });
   });
 

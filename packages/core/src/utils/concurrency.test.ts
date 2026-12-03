@@ -8,6 +8,11 @@ describe('pMap', () => {
     expect(results).toEqual([2, 4, 6, 8, 10]);
   });
 
+  it('passes each item its index in the input array', async () => {
+    const results = await pMap(['a', 'b', 'c', 'd'], async (s, i) => `${i}:${s}`, 2);
+    expect(results).toEqual(['0:a', '1:b', '2:c', '3:d']);
+  });
+
   it('respects concurrency limit', async () => {
     let running = 0;
     let maxRunning = 0;

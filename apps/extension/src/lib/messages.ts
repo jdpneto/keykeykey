@@ -74,6 +74,7 @@ export type BackgroundMessage =
   | { type: 'UPDATE_SETTINGS'; settings: Partial<Settings> }
   | { type: 'SET_PIN'; pin: string }
   | { type: 'REMOVE_PIN' }
+  | { type: 'DISMISS_PIN_REENTRY' }
   | { type: 'GET_ACTIVE_TAB_URL' }
   | { type: 'CAPTURE_VISIBLE_TAB' }
   | { type: 'CLIPBOARD_COPIED' }
@@ -130,7 +131,18 @@ export type ContentPushMessage =
 
 export type VaultStatusResponse = {
   status: 'loading' | 'needs_setup' | 'locked' | 'unlocked';
+  /** A PIN is armed for this browser session (PIN unlock is possible). */
   hasPIN: boolean;
+  /** Digit count of the armed PIN, or null when none is armed. */
+  pinLength: number | null;
+  /**
+   * PIN unlock is turned on but nothing is armed: the browser restarted, the
+   * PIN was locked out, or the on-disk PIN from an older release was wiped.
+   * The PIN must be re-entered after a master-password unlock.
+   */
+  pinNeedsReentry: boolean;
+  /** pinNeedsReentry, and the user has not said "Not now" this browser session. */
+  promptPinReentry: boolean;
   itemCount: number;
 };
 

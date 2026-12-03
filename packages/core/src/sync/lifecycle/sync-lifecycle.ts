@@ -9,19 +9,17 @@ import type { AdapterOverrides } from '../config/factory.js';
 import type { SyncConfig } from '../config/schema.js';
 import { DEFAULT_SYNC_CONFIG } from '../config/schema.js';
 import { connectSyncEngine } from '../connect.js';
-import { restoreFromCloud as restoreFromCloudCore } from './restore.js';
+import { restoreFromCloud as restoreFromCloudCore, decryptRemoteItems } from './restore.js';
 import type { RestoreProgressEvent } from './restore.js';
 import { deleteCloudVault } from '../delete-cloud-vault.js';
 import { mergeItemSets } from '../core/merge.js';
 import { generateSyncSalt, deriveMEK } from '../blob/mek.js';
-import { decrypt } from '../../crypto/encryption.js';
 import { SyncEngine } from '../core/sync-engine.js';
 import type { SyncableStore, VaultMismatchInfo } from '../core/sync-engine.js';
 import { unlockVault, serializeVaultHeader } from '../../crypto/vault-header.js';
 import type { VaultHeader } from '../../crypto/vault-header.js';
 import { toBase64 } from '../../utils/base64.js';
 import { pMap } from '../../utils/concurrency.js';
-import { VaultItemSchema } from '../../models/vault-item.js';
 import type { VaultItem } from '../../models/vault-item.js';
 import type { PlatformStorage } from './platform-storage.js';
 
@@ -297,34 +295,25 @@ export class SyncLifecycle {
     added?: number;
     updated?: number;
   }> {
+    const config = this._config;
+    let engineTornDown = false;
     try {
-      const config = this._config;
       if (!config || config.provider === 'none' || !config.masterPassword)
         return { success: false, error: 'No sync configured or master password missing' };
 
       const adapter = createAdapterFromConfig(config, this._adapterOverrides);
       if (!adapter) return { success: false, error: 'Could not create adapter' };
 
-      // Tear the old engine down BEFORE we mutate the local store. Otherwise
-      // its store-subscription would schedule a debounced sync against the
-      // now-stale mek/syncSalt and surface as a spurious mismatch after the
-      // fresh engine has already taken over. destroy() in _teardownEngine
-      // also clears any pending debounce timer.
-      this._teardownEngine();
-
       // 1. Download and decrypt remote vault
       const restoreResult = await restoreFromCloudCore(adapter, config.masterPassword);
 
-      // 2. Decrypt remote items with Zod validation
+      // 2. Decrypt and validate every remote item (all-or-nothing) BEFORE
+      //    touching the store or local storage.
       const remoteHeader = restoreResult.header;
       const remoteDEK = await unlockVault(remoteHeader, config.masterPassword);
       let remoteItems: VaultItem[];
       try {
-        remoteItems = await pMap(restoreResult.encryptedItems, async (encBytes) => {
-          const plainBytes = decrypt(encBytes, remoteDEK);
-          const parsed = JSON.parse(new TextDecoder().decode(plainBytes));
-          return VaultItemSchema.parse(parsed);
-        });
+        remoteItems = (await decryptRemoteItems(restoreResult, remoteDEK)).map((r) => r.item);
       } finally {
         remoteDEK.fill(0);
       }
@@ -332,6 +321,15 @@ export class SyncLifecycle {
       // 3. Merge with local items (LWW)
       const localItems = this._store.getState().items;
       const { merged, added, updated } = mergeItemSets(localItems, remoteItems);
+
+      // Tear the old engine down BEFORE we mutate the local store. Otherwise
+      // its store-subscription would schedule a debounced sync against the
+      // now-stale mek/syncSalt and surface as a spurious mismatch after the
+      // fresh engine has already taken over. destroy() in _teardownEngine
+      // also clears any pending debounce timer. Not earlier: if the download
+      // or validation above fails, the running engine is left untouched.
+      this._teardownEngine();
+      engineTornDown = true;
 
       // 4. Update store
       this._store.setState({ items: merged });
@@ -375,6 +373,18 @@ export class SyncLifecycle {
 
       return { success: true, added, updated };
     } catch (e) {
+      // A failure after the teardown (persisting, wiping the remote, deriving
+      // the new MEK) would otherwise leave background sync silently stopped
+      // until the next unlock. Restart it the same way unlock does; the
+      // engine re-reads the remote and re-flags a mismatch if one remains.
+      if (engineTornDown && !this._engine && config) {
+        await this._createAndStartEngine(config, 'fireAndForget').catch((err: unknown) => {
+          console.error(
+            '[SyncLifecycle] restarting sync after failed merge failed:',
+            err instanceof Error ? err.message : err,
+          );
+        });
+      }
       return { success: false, error: e instanceof Error ? e.message : String(e) };
     }
   }
@@ -397,34 +407,39 @@ export class SyncLifecycle {
 
       await this._setupUrlPrefix(config);
 
-      // 1. Download and decrypt
+      // 1. Download, verify manifest hashes, and unlock the remote header.
       const result = await restoreFromCloudCore(adapter, masterPassword, onProgress);
-
-      // 2. Save vault header
-      const headerBytes = serializeVaultHeader(result.header);
-      await this._storage.saveVaultHeader(toBase64(headerBytes));
-      await this._storage.setVaultSetupComplete(true);
-
-      // 3. Delete old items and save new ones
-      await this._storage.deleteAllItems();
       const dek = await unlockVault(result.header, masterPassword);
       try {
+        // 2. Decrypt and validate EVERY remote item before writing anything.
+        //    A bad remote item throws here and leaves the local vault untouched.
+        const restored = await decryptRemoteItems(result, dek);
+
+        // 3. Replace local data: header, then items (original ciphertext).
+        //    NOT atomic: PlatformStorage has no transaction, so a storage
+        //    failure partway through (quota, I/O, app killed) can leave the
+        //    remote header with local items deleted or partly replaced. The
+        //    remote is intact, so re-running the restore repairs it. A
+        //    transactional `PlatformStorage.replaceVault(header, items)` is a
+        //    tracked follow-up.
+        const headerBytes = serializeVaultHeader(result.header);
+        await this._storage.saveVaultHeader(toBase64(headerBytes));
+        await this._storage.setVaultSetupComplete(true);
+        await this._storage.deleteAllItems();
         let importedCount = 0;
-        const importTotal = result.encryptedItems.length;
-        await pMap(result.encryptedItems, async (encBytes) => {
-          const plainBytes = decrypt(encBytes, dek);
-          const item = VaultItemSchema.parse(JSON.parse(new TextDecoder().decode(plainBytes)));
+        const importTotal = restored.length;
+        await pMap(restored, async ({ item, encrypted }) => {
           await this._storage.saveEncryptedItem(
             item.id,
             item.type,
-            toBase64(encBytes),
+            toBase64(encrypted),
             item.createdAt,
             item.updatedAt,
           );
           importedCount++;
           onProgress?.({ phase: 'importing', completed: importedCount, total: importTotal });
         });
-        const itemCount = result.encryptedItems.length;
+        const itemCount = restored.length;
 
         // 4. Save config with master password
         const configWithPassword: SyncConfig = { ...config, masterPassword };
@@ -492,12 +507,17 @@ export class SyncLifecycle {
       header.argon2Params,
     );
 
+    // Label every blob the engine writes with the params the MEK was actually
+    // derived with — the remote preamble's when a blob exists. Using the local
+    // header's params here would write a preamble that doesn't match its MEK
+    // whenever the two differ, making the remote undecryptable (permanent
+    // vault mismatch) on every device.
     await this._createEngine(
       config,
       mekResult.mek,
       mekResult.syncSalt,
       vaultHeaderBytes,
-      header.argon2Params,
+      mekResult.mekArgon2Params,
       initialSyncMode,
     );
   }

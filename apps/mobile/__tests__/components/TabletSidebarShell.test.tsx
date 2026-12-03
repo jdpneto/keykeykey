@@ -31,7 +31,9 @@ function flattenRenderedStyle(style: unknown) {
   return StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style);
 }
 
-function makeProps(overrides: Record<string, unknown> = {}) {
+type ShellProps = React.ComponentProps<typeof TabletSidebarShell>;
+
+function makeProps(overrides: Record<string, unknown> = {}): ShellProps {
   const routes = [
     { key: 'index-key', name: 'index', params: undefined },
     { key: 'auth-key', name: 'authenticator', params: undefined },
@@ -51,7 +53,9 @@ function makeProps(overrides: Record<string, unknown> = {}) {
     navigateToTab: jest.fn(),
     insets: { top: 0, right: 0, bottom: 0, left: 0 },
     ...overrides,
-  } as any;
+    // Stubs only the tab-bar props TabletSidebarShell reads (state, emitter,
+    // navigateToTab, insets), not the full navigator-supplied object.
+  } as unknown as ShellProps;
 }
 
 describe('TabletSidebarShell', () => {

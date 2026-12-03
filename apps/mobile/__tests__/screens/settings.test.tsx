@@ -10,7 +10,7 @@ jest.mock('react-native', () => {
   const React = require('react');
   RN.useColorScheme = jest.fn(() => 'light');
   // Modal doesn't render through the portal in Jest; render children inline when visible.
-  RN.Modal = ({ children, visible }: any) =>
+  RN.Modal = ({ children, visible }: { children?: React.ReactNode; visible?: boolean }) =>
     visible ? React.createElement(RN.View, null, children) : null;
   RN.ActionSheetIOS = {
     ...RN.ActionSheetIOS,
@@ -54,9 +54,10 @@ jest.mock('../../lib/vault-context', () => ({
   useVault: () => mockVaultState,
 }));
 
+// Mirrors the core new-PIN length rule (6–8 digits).
 jest.mock('@keykeykey/core/pin', () => ({
   validatePin: (pin: string) => {
-    if (!/^\d{4,8}$/.test(pin)) return { valid: false, error: 'PIN must be 4–8 digits.' };
+    if (!/^\d{6,8}$/.test(pin)) return { valid: false, error: 'PIN must be 6–8 digits' };
     return { valid: true };
   },
 }));
@@ -120,7 +121,7 @@ jest.mock('@keykeykey/ui', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 const realOS = Platform.OS;
@@ -316,14 +317,36 @@ describe('SettingsScreen', () => {
     await fireEvent(getByTestId('pin-unlock-switch'), 'valueChange', true);
 
     const inputs = getAllByPlaceholderText(/Enter PIN|Re-enter PIN/);
+    await fireEvent.changeText(inputs[0], '135790');
+    await fireEvent.changeText(inputs[1], '135790');
+
+    await fireEvent.press(getByText('Enable PIN Unlock'));
+
+    await waitFor(() => {
+      expect(mockEnablePin).toHaveBeenCalledWith('135790');
+    });
+  });
+
+  it('rejects a new 4-digit PIN', async () => {
+    const { getByTestId, getByText, getAllByPlaceholderText } = await render(<SettingsScreen />);
+    await fireEvent(getByTestId('pin-unlock-switch'), 'valueChange', true);
+
+    const inputs = getAllByPlaceholderText(/Enter PIN|Re-enter PIN/);
     await fireEvent.changeText(inputs[0], '1357');
     await fireEvent.changeText(inputs[1], '1357');
 
     await fireEvent.press(getByText('Enable PIN Unlock'));
 
     await waitFor(() => {
-      expect(mockEnablePin).toHaveBeenCalledWith('1357');
+      expect(getByText('PIN must be 6–8 digits')).toBeTruthy();
     });
+    expect(mockEnablePin).not.toHaveBeenCalled();
+  });
+
+  it('tells the user new PINs are 6–8 digits', async () => {
+    const { getByTestId, getByText } = await render(<SettingsScreen />);
+    await fireEvent(getByTestId('pin-unlock-switch'), 'valueChange', true);
+    expect(getByText(/Choose a 6–8 digit PIN/)).toBeTruthy();
   });
 
   it('shows error when PINs do not match', async () => {
@@ -331,8 +354,8 @@ describe('SettingsScreen', () => {
     await fireEvent(getByTestId('pin-unlock-switch'), 'valueChange', true);
 
     const inputs = getAllByPlaceholderText(/Enter PIN|Re-enter PIN/);
-    await fireEvent.changeText(inputs[0], '1357');
-    await fireEvent.changeText(inputs[1], '2468');
+    await fireEvent.changeText(inputs[0], '135790');
+    await fireEvent.changeText(inputs[1], '246813');
 
     await fireEvent.press(getByText('Enable PIN Unlock'));
 
@@ -362,6 +385,32 @@ describe('SettingsScreen', () => {
       await waitFor(() => {
         expect(mockResetVault).toHaveBeenCalled();
       });
+    });
+  });
+
+  // Audit finding L15: keychain debug tools (layout dump + probe item
+  // writes) must not ship in release builds.
+  describe('iOS keychain debug rows', () => {
+    const globalWithDev = globalThis as unknown as { __DEV__: boolean };
+    const realDev = globalWithDev.__DEV__;
+    afterEach(() => {
+      globalWithDev.__DEV__ = realDev;
+    });
+
+    it('are hidden in release builds', async () => {
+      setPlatformOS('ios');
+      globalWithDev.__DEV__ = false;
+      const { queryByText } = await render(<SettingsScreen />);
+      expect(queryByText('Keychain Diagnostic')).toBeNull();
+      expect(queryByText('SecureStore Probe')).toBeNull();
+    });
+
+    it('are available in development builds', async () => {
+      setPlatformOS('ios');
+      globalWithDev.__DEV__ = true;
+      const { getByText } = await render(<SettingsScreen />);
+      expect(getByText('Keychain Diagnostic')).toBeTruthy();
+      expect(getByText('SecureStore Probe')).toBeTruthy();
     });
   });
 });

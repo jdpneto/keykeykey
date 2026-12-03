@@ -227,7 +227,7 @@ export function QuickUnlockPrompt() {
           </div>
           <div style={titleStyle}>Set up a PIN?</div>
           <div style={subtitleStyle}>
-            A 4–8 digit PIN lets you unlock your vault quickly without your master password.
+            A 6–8 digit PIN lets you unlock your vault quickly without your master password.
           </div>
           <button style={primaryButtonStyle} onClick={handleSetupPin}>
             Set up PIN
@@ -251,7 +251,7 @@ export function QuickUnlockPrompt() {
           <KeyRound size={28} color={theme.colors.primary} />
         </div>
         <div style={titleStyle}>Create a PIN</div>
-        <div style={subtitleStyle}>Enter a 4–8 digit PIN. Avoid simple sequences like 1234.</div>
+        <div style={subtitleStyle}>Enter a 6–8 digit PIN. Avoid simple sequences like 123456.</div>
         <input
           type="password"
           inputMode="numeric"

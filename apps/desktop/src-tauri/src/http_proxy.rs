@@ -5,15 +5,23 @@
 //! so we proxy HTTP requests through Rust where there are no CORS restrictions.
 //!
 //! Security: All requests are validated against a configured URL prefix (set when
-//! sync is configured). RFC 1918 / link-local / cloud metadata addresses are
-//! blocked to prevent SSRF attacks.
+//! sync is configured) and must share its origin. HTTPS is enforced here too,
+//! not only in TS (plain http only to localhost / 127.0.0.1 / [::1]), URLs
+//! with credentials are refused, and RFC 1918 / link-local / IPv6 ULA / cloud
+//! metadata addresses are blocked to prevent SSRF attacks — including IPv6
+//! literals that embed such an IPv4 address (IPv4-mapped / -compatible,
+//! NAT64 `64:ff9b::/96`, 6to4 `2002::/16`). Only **IP-literal** hosts are
+//! checked: a hostname is never resolved here, so one that resolves into a
+//! blocked range is not refused. (Resolving and blocking would break existing
+//! users whose WebDAV server is a LAN name such as `nas.local`.) TLS itself (aws-lc-rs, TLS 1.3 only, X25519MLKEM768 first) is
+//! pinned in `http_client.rs`.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use tauri::State;
-use url::Url;
+use url::{Host, Url};
 
 /// Shared state for the HTTP proxy — holds a reusable reqwest client
 /// and the allowed URL prefix for SSRF protection.
@@ -80,13 +88,99 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
             if segments[0] & 0xffc0 == 0xfe80 {
                 return true;
             }
-            // Block IPv4-mapped addresses (::ffff:x.x.x.x) that map to blocked ranges
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
+            // IPv6 addresses that carry an IPv4 address reach that IPv4 host
+            // (directly, via a NAT64 gateway or a 6to4 relay), so judge them
+            // by the embedded address.
+            match embedded_ipv4(&v6) {
+                Some(v4) => is_blocked_ip(IpAddr::V4(v4)),
+                None => false,
             }
-            false
         }
     }
+}
+
+/// The IPv4 address embedded in an IPv6 literal, for the encodings that
+/// route to it:
+/// * `::ffff:a.b.c.d` (IPv4-mapped) and `::a.b.c.d` (deprecated
+///   IPv4-compatible) — [`Ipv6Addr::to_ipv4`] covers both;
+/// * NAT64 `64:ff9b::/96` (RFC 6052 well-known prefix) and the local-use
+///   `64:ff9b:1::/48` (RFC 8215) with the common /96 layout — last 32 bits;
+/// * 6to4 `2002::/16` (RFC 3056) — bits 16..48.
+fn embedded_ipv4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4() {
+        return Some(v4);
+    }
+    let seg = v6.segments();
+    let from_segments = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+    let nat64_wkp = seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    let nat64_local = seg[..3] == [0x64, 0xff9b, 1];
+    if nat64_wkp || nat64_local {
+        return Some(from_segments(seg[6], seg[7]));
+    }
+    if seg[0] == 0x2002 {
+        return Some(from_segments(seg[1], seg[2]));
+    }
+    None
+}
+
+/// Shown when a URL is not https (or plain http to loopback) or carries
+/// credentials. Mirrors core's `normalizeAndValidateBaseUrl` message.
+const HTTPS_REQUIRED_MESSAGE: &str =
+    "WebDAV sync requires HTTPS for security. Use https:// or http://localhost for local development.";
+
+/// Plain `http://` is only acceptable to the local machine: `localhost`,
+/// `127.0.0.1` or `[::1]`. (Local LAN testing against an http WebDAV server
+/// needs a temporary bypass here too — see "Local Network Testing" in
+/// CLAUDE.md; never commit it.)
+fn is_plain_http_allowed(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        Host::Ipv4(v4) => *v4 == Ipv4Addr::LOCALHOST,
+        Host::Ipv6(v6) => *v6 == Ipv6Addr::LOCALHOST,
+    }
+}
+
+/// Checks every proxied URL (prefix, request, redirect target) must pass on
+/// its own: https only (http only for loopback), no userinfo, and an IP
+/// literal host must not be in a blocked range.
+///
+/// The host is matched via `Url::host()`, not `host_str()`: the latter keeps
+/// the brackets of IPv6 literals (`[fe80::1]`), which never parse as an
+/// `IpAddr`, so IPv6 hosts used to skip `is_blocked_ip` entirely.
+fn validate_target(parsed: &Url) -> Result<(), String> {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(HTTPS_REQUIRED_MESSAGE.to_string());
+    }
+    let host = match (parsed.scheme(), parsed.host()) {
+        ("https", Some(host)) => host,
+        ("http", Some(host)) if is_plain_http_allowed(&host) => host,
+        _ => return Err(HTTPS_REQUIRED_MESSAGE.to_string()),
+    };
+    let ip = match host {
+        Host::Domain(_) => None,
+        Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
+    };
+    if let Some(ip) = ip {
+        if is_blocked_ip(ip) {
+            return Err(format!("Blocked address: {ip}"));
+        }
+    }
+    Ok(())
+}
+
+/// Parse and validate a sync URL prefix (used by `set_sync_url_prefix`).
+fn validate_prefix(prefix: &str) -> Result<Url, String> {
+    let parsed = Url::parse(prefix).map_err(|_| HTTPS_REQUIRED_MESSAGE.to_string())?;
+    validate_target(&parsed)?;
+    Ok(parsed)
+}
+
+/// Same scheme, host and (effective) port.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 /// Validate a URL against the allowed prefix and blocked IP ranges.
@@ -100,22 +194,14 @@ fn validate_url(url_str: &str, allowed_prefix: &Option<String>) -> Result<(), St
         return Err(format!("URL not allowed: must start with {}", prefix));
     }
 
-    // Parse URL and check host
     let parsed = Url::parse(url_str).map_err(|e| format!("Invalid URL: {e}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?;
+    validate_target(&parsed)?;
 
-    // Allow "localhost" explicitly
-    if host == "localhost" {
-        return Ok(());
-    }
-
-    // Check if host is a raw IP address
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            return Err(format!("Blocked address: {host}"));
-        }
+    // A bare-origin prefix ("https://dav.example.com") is also a string prefix
+    // of "https://dav.example.com.evil.net/…" — require the same origin.
+    let prefix_parsed = validate_prefix(prefix)?;
+    if !same_origin(&parsed, &prefix_parsed) {
+        return Err(format!("URL not allowed: must start with {}", prefix));
     }
 
     Ok(())
@@ -133,10 +219,14 @@ fn validate_redirect_origin(url_str: &str, allowed_prefix: &Option<String>) -> R
     let prefix_parsed = Url::parse(prefix).map_err(|e| format!("Invalid prefix URL: {e}"))?;
 
     if prefix_parsed.scheme() == "https" && redirect_parsed.scheme() == "http" {
-        return Err("HTTPS to HTTP redirect blocked".to_string());
+        return Err(
+            "HTTPS to HTTP redirect blocked: the WebDAV server redirected to plain \
+                    HTTP. Check its reverse proxy configuration so HTTPS is used end-to-end."
+                .to_string(),
+        );
     }
 
-    if redirect_parsed.host_str() != prefix_parsed.host_str()
+    if redirect_parsed.host() != prefix_parsed.host()
         || redirect_parsed.port() != prefix_parsed.port()
     {
         return Err(format!(
@@ -146,18 +236,8 @@ fn validate_redirect_origin(url_str: &str, allowed_prefix: &Option<String>) -> R
         ));
     }
 
-    // Also check the redirect target isn't a blocked IP (same SSRF check as initial request)
-    if let Some(host) = redirect_parsed.host_str() {
-        if host != "localhost" {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                if is_blocked_ip(ip) {
-                    return Err(format!("Redirect to blocked address: {host}"));
-                }
-            }
-        }
-    }
-
-    Ok(())
+    // Same scheme/userinfo/SSRF checks as the initial request.
+    validate_target(&redirect_parsed).map_err(|e| format!("Redirect blocked: {e}"))
 }
 
 /// Maximum number of redirects to follow manually.
@@ -204,10 +284,11 @@ pub async fn http_proxy(
             builder = builder.body(body.clone());
         }
 
+        // TLS version failures become a clear "server must support TLS 1.3".
         let response = builder
             .send()
             .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+            .map_err(|e| crate::http_client::describe_request_error("HTTP request failed", &e))?;
 
         let status = response.status().as_u16();
 
@@ -272,16 +353,37 @@ pub async fn http_proxy(
     }
 }
 
+/// Validate a prefix and compute the new proxy allowlist. An invalid prefix
+/// clears the allowlist (fail closed) and returns the validation error.
+fn apply_url_prefix(slot: &Mutex<Option<String>>, prefix: Option<String>) -> Result<(), String> {
+    let validated = match prefix {
+        Some(p) => validate_prefix(&p).map(|_| Some(p)),
+        None => Ok(None),
+    };
+    let mut guard = slot.lock().unwrap();
+    match validated {
+        Ok(p) => {
+            *guard = p;
+            Ok(())
+        }
+        Err(e) => {
+            *guard = None;
+            Err(e)
+        }
+    }
+}
+
 /// Set the allowed URL prefix for the HTTP proxy.
 /// Call this when sync is configured to restrict which URLs the proxy can reach.
-/// Pass None to block all requests.
+/// Pass None to block all requests. The prefix itself must be https (or http
+/// to loopback), carry no credentials and not name a blocked IP; otherwise the
+/// proxy is left with no prefix and an error is returned.
 #[tauri::command]
 pub fn set_sync_url_prefix(
     state: State<'_, ProxyState>,
     prefix: Option<String>,
 ) -> Result<(), String> {
-    *state.allowed_url_prefix.lock().unwrap() = prefix;
-    Ok(())
+    apply_url_prefix(&state.allowed_url_prefix, prefix)
 }
 
 #[cfg(test)]
@@ -341,9 +443,9 @@ mod tests {
 
     #[test]
     fn validate_url_blocks_metadata() {
-        let prefix = Some("http://169.254.169.254".to_string());
-        let result = validate_url("http://169.254.169.254/latest/meta-data", &prefix);
-        assert!(result.is_err());
+        let prefix = Some("https://169.254.169.254".to_string());
+        let result = validate_url("https://169.254.169.254/latest/meta-data", &prefix);
+        assert!(result.unwrap_err().contains("Blocked address"));
     }
 
     #[test]
@@ -380,5 +482,181 @@ mod tests {
         assert!(result
             .unwrap_err()
             .contains("HTTPS to HTTP redirect blocked"));
+    }
+
+    // ---- L14: scheme / userinfo / IPv6 enforcement in Rust -----------------
+
+    fn target(url: &str) -> Result<(), String> {
+        validate_target(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn blocks_ipv6_ula_link_local_and_mapped_private_v4() {
+        for ip in [
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.169.254",
+            // IPv4-compatible (deprecated) form of 169.254.169.254 / 10.0.0.1
+            "::a9fe:a9fe",
+            "::10.0.0.1",
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::c0a8:101",
+            "64:ff9b::172.16.0.1",
+            // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215), /96 embedding
+            "64:ff9b:1::a9fe:a9fe",
+            // 6to4 2002::/16 (RFC 3056): IPv4 in bits 16..48
+            "2002:a9fe:a9fe::",
+            "2002:c0a8:0101::1",
+            "2002:0a00:0001:1234::1",
+        ] {
+            assert!(is_blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "::1",
+            "2606:4700::1",
+            "fec0::1",
+            "::ffff:8.8.8.8",
+            "::808:808",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn ipv6_literal_hosts_are_checked_against_blocked_ranges() {
+        // host_str() would return "[fd00::1]", which never parsed as an IpAddr.
+        for url in [
+            "https://[fd00::1]/dav",
+            "https://[fe80::1]/dav",
+            "https://[::ffff:192.168.1.10]/dav",
+            "https://[::ffff:a9fe:a9fe]/latest/meta-data",
+            "https://[64:ff9b::a9fe:a9fe]/latest/meta-data",
+            "https://[64:ff9b::c0a8:101]/dav",
+            "https://[::a9fe:a9fe]/latest/meta-data",
+            "https://[2002:a9fe:a9fe::]/latest/meta-data",
+        ] {
+            assert!(
+                target(url).unwrap_err().contains("Blocked address"),
+                "{url}"
+            );
+        }
+        assert!(target("https://[2606:4700::1111]/dav").is_ok());
+        assert!(target("http://[::1]:8080/dav").is_ok());
+    }
+
+    #[test]
+    fn validate_url_blocks_ipv6_literal_prefix_and_request() {
+        let prefix = Some("https://[fd00::1]/dav".to_string());
+        let result = validate_url("https://[fd00::1]/dav/vault.enc", &prefix);
+        assert!(result.unwrap_err().contains("Blocked address"));
+    }
+
+    #[test]
+    fn requires_https_except_loopback() {
+        for url in [
+            "http://dav.example.com/dav",
+            "http://8.8.8.8/dav",
+            "http://127.0.0.2/dav",
+            "http://localhost.example.com/dav",
+            "ftp://dav.example.com/dav",
+            "ws://localhost/dav",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(target(url).unwrap_err(), HTTPS_REQUIRED_MESSAGE, "{url}");
+        }
+        for url in [
+            "https://dav.example.com/dav",
+            "http://localhost:8080/dav",
+            "http://LOCALHOST:8080/dav",
+            "http://127.0.0.1:8080/dav",
+            "http://[::1]:8080/dav",
+        ] {
+            assert!(target(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_userinfo() {
+        for url in [
+            "https://user:pass@dav.example.com/dav",
+            "https://user@dav.example.com/dav",
+            "https://:pass@dav.example.com/dav",
+            "http://user:pass@localhost:8080/dav",
+        ] {
+            assert_eq!(target(url).unwrap_err(), HTTPS_REQUIRED_MESSAGE, "{url}");
+        }
+    }
+
+    #[test]
+    fn validate_url_rejects_http_to_non_loopback_even_if_prefix_matches() {
+        let prefix = Some("http://dav.example.com".to_string());
+        assert_eq!(
+            validate_url("http://dav.example.com/vault.enc", &prefix).unwrap_err(),
+            HTTPS_REQUIRED_MESSAGE
+        );
+    }
+
+    #[test]
+    fn validate_url_requires_same_origin_as_prefix() {
+        let prefix = Some("https://dav.example.com".to_string());
+        assert!(validate_url("https://dav.example.com/vault.enc", &prefix).is_ok());
+        // String-prefix matches that are a different host or port.
+        assert!(validate_url("https://dav.example.com.evil.net/x", &prefix).is_err());
+        assert!(validate_url("https://dav.example.com:8443/x", &prefix).is_err());
+        assert!(validate_url("https://dav.example.com@evil.net/x", &prefix).is_err());
+    }
+
+    #[test]
+    fn validate_url_allows_explicit_default_port_prefix() {
+        let prefix = Some("https://dav.example.com:443/dav".to_string());
+        assert!(validate_url("https://dav.example.com:443/dav/x", &prefix).is_ok());
+    }
+
+    #[test]
+    fn set_prefix_accepts_valid_and_clears() {
+        let slot = Mutex::new(None);
+        let p = "https://cloud.example.com/remote.php/dav/files/u".to_string();
+        assert!(apply_url_prefix(&slot, Some(p.clone())).is_ok());
+        assert_eq!(*slot.lock().unwrap(), Some(p));
+        assert!(apply_url_prefix(&slot, None).is_ok());
+        assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn set_prefix_rejects_invalid_and_fails_closed() {
+        for bad in [
+            "http://dav.example.com/dav",
+            "https://user:pw@dav.example.com/dav",
+            "https://[fe80::1]/dav",
+            "https://192.168.1.10/dav",
+            "not a url",
+            "javascript:alert(1)",
+        ] {
+            let slot = Mutex::new(Some("https://dav.example.com".to_string()));
+            assert!(
+                apply_url_prefix(&slot, Some(bad.to_string())).is_err(),
+                "{bad}"
+            );
+            assert_eq!(*slot.lock().unwrap(), None, "{bad} must clear the prefix");
+        }
+    }
+
+    #[test]
+    fn validate_redirect_origin_checks_ipv6_and_userinfo() {
+        let prefix = Some("https://dav.example.com/dav".to_string());
+        assert!(validate_redirect_origin("https://user:pw@dav.example.com/dav", &prefix).is_err());
+        // Same-host IPv6 literal redirects are still SSRF-checked.
+        let v6 = Some("https://[fd00::1]/dav".to_string());
+        assert!(validate_redirect_origin("https://[fd00::1]/dav/x", &v6)
+            .unwrap_err()
+            .contains("Blocked address"));
     }
 }

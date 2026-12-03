@@ -1,36 +1,57 @@
 /**
  * In-memory mock of browser.* APIs for testing.
- * Provides: storage.local, runtime, alarms, tabs, windows.
+ * Provides: storage.local, storage.session, runtime, alarms, tabs, windows.
  */
 
 type StorageData = Record<string, unknown>;
 type Listener = (...args: unknown[]) => void;
 
+function createStorageArea(getData: () => StorageData) {
+  return {
+    get: async (keys: string | string[] | null) => {
+      const data = getData();
+      if (keys === null) return { ...data };
+      const keyList = typeof keys === 'string' ? [keys] : keys;
+      const result: StorageData = {};
+      for (const k of keyList) {
+        if (k in data) result[k] = data[k];
+      }
+      return result;
+    },
+    set: async (items: StorageData) => {
+      Object.assign(getData(), items);
+    },
+    remove: async (keys: string | string[]) => {
+      const data = getData();
+      const keyList = typeof keys === 'string' ? [keys] : keys;
+      for (const k of keyList) delete data[k];
+    },
+  };
+}
+
 export function createBrowserMock() {
   let storageData: StorageData = {};
+  // browser.storage.session: memory-only, cleared on browser restart.
+  let sessionData: StorageData = {};
+  const sessionAccessLevelCalls: Array<{ accessLevel: string }> = [];
   const listeners: Record<string, Listener[]> = {};
   const alarms: Record<string, { name: string; scheduledTime: number }> = {};
 
   return {
     storage: {
-      local: {
-        get: async (keys: string | string[] | null) => {
-          if (keys === null) return { ...storageData };
-          const keyList = typeof keys === 'string' ? [keys] : keys;
-          const result: StorageData = {};
-          for (const k of keyList) {
-            if (k in storageData) result[k] = storageData[k];
-          }
-          return result;
-        },
-        set: async (items: StorageData) => {
-          Object.assign(storageData, items);
-        },
-        remove: async (keys: string | string[]) => {
-          const keyList = typeof keys === 'string' ? [keys] : keys;
-          for (const k of keyList) delete storageData[k];
+      local: createStorageArea(() => storageData),
+      session: {
+        ...createStorageArea(() => sessionData),
+        setAccessLevel: async (options: { accessLevel: string }) => {
+          sessionAccessLevelCalls.push(options);
         },
       },
+    },
+    /** Every storage.session.setAccessLevel call, in order. */
+    _sessionAccessLevelCalls: sessionAccessLevelCalls,
+    /** Simulate a browser restart: storage.session is wiped, storage.local survives. */
+    _restartBrowser: () => {
+      sessionData = {};
     },
     runtime: {
       id: 'mock-extension-id',
@@ -118,6 +139,8 @@ export function createBrowserMock() {
     },
     _reset: () => {
       storageData = {};
+      sessionData = {};
+      sessionAccessLevelCalls.length = 0;
       for (const key of Object.keys(listeners)) delete listeners[key];
       for (const key of Object.keys(alarms)) delete alarms[key];
     },

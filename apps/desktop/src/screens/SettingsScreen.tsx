@@ -311,7 +311,7 @@ export function SettingsScreen() {
                 marginBottom: 12,
               }}
             >
-              Choose a 4–8 digit PIN. Avoid simple patterns like 1234 or 0000.
+              Choose a 6–8 digit PIN. Avoid simple patterns like 123456 or 000000.
             </div>
 
             {pinError && (

@@ -70,10 +70,6 @@ vi.mock('../../lib/theme', () => ({
   }),
 }));
 
-vi.mock('@keykeykey/core/pin', () => ({
-  validatePin: vi.fn(() => ({ valid: true })),
-}));
-
 vi.mock('../../lib/native-dialog', () => ({
   confirmAction: (...args: unknown[]) => mockConfirmAction(...args),
   showError: vi.fn(),
@@ -112,6 +108,36 @@ describe('SettingsScreen', () => {
     renderSettings();
     fireEvent.click(screen.getByText('PIN Unlock'));
     await waitFor(() => expect(mockDisablePin).toHaveBeenCalledTimes(1));
+  });
+
+  describe('setting a new PIN (real validatePin)', () => {
+    function enterPin(pin: string, confirm = pin) {
+      renderSettings();
+      fireEvent.click(screen.getByText('PIN Unlock'));
+      fireEvent.change(screen.getByPlaceholderText('Enter PIN'), { target: { value: pin } });
+      fireEvent.change(screen.getByPlaceholderText('Re-enter PIN'), {
+        target: { value: confirm },
+      });
+      fireEvent.click(screen.getByText('Enable PIN'));
+    }
+
+    it('rejects a new 4-digit PIN', async () => {
+      enterPin('1357');
+      expect(await screen.findByText('PIN must be 6–8 digits')).toBeInTheDocument();
+      expect(mockEnablePin).not.toHaveBeenCalled();
+    });
+
+    it('rejects a trivial 6-digit PIN', async () => {
+      enterPin('123456');
+      expect(await screen.findByText('PIN must not be sequential digits')).toBeInTheDocument();
+      expect(mockEnablePin).not.toHaveBeenCalled();
+    });
+
+    it('accepts a 6-digit PIN', async () => {
+      mockEnablePin.mockResolvedValue(undefined);
+      enterPin('482917');
+      await waitFor(() => expect(mockEnablePin).toHaveBeenCalledWith('482917'));
+    });
   });
 
   it('renders settings title', () => {

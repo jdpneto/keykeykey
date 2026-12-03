@@ -11,11 +11,52 @@ import {
 } from './vault-header.js';
 
 import { generateRecoveryKey } from './recovery.js';
-import { VAULT_VERSION, SALT_SIZE, MANAGED_NONCE_OVERHEAD, KEY_SIZE } from './constants.js';
+import {
+  ARGON2_PRESETS,
+  VAULT_VERSION,
+  SALT_SIZE,
+  MANAGED_NONCE_OVERHEAD,
+  KEY_SIZE,
+} from './constants.js';
 import type { Argon2Params } from './constants.js';
+import type { VaultHeader } from './vault-header.js';
 
-/** Fast test params — NOT for production. */
+/**
+ * Fast test params — NOT for production. Below the Argon2 floor, so headers
+ * built with them can't go through deserializeVaultHeader / changeMasterPassword:
+ * tests that need a real KDF round-trip use {@link POLICY_PARAMS}, and
+ * byte-level tests relabel the header with {@link withPolicyParams}.
+ */
 const TEST_PARAMS: Argon2Params = { t: 1, m: 256, p: 1, dkLen: 32 };
+
+/** The shipped preset (= the Argon2 floor). */
+const POLICY_PARAMS: Argon2Params = ARGON2_PRESETS.mobile;
+
+/** A structurally valid v2 header with fixed bytes — no KDF, for byte-level tests. */
+function syntheticHeader(argon2Params: Argon2Params = POLICY_PARAMS): VaultHeader {
+  return {
+    version: VAULT_VERSION,
+    vaultId: '3f1d2c4b-5a69-4788-9a0b-1c2d3e4f5a6b',
+    masterSalt: new Uint8Array(SALT_SIZE).fill(0xaa),
+    recoverySalt: new Uint8Array(SALT_SIZE).fill(0xbb),
+    argon2Params: { ...argon2Params },
+    masterWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x11),
+    recoveryWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x22),
+  };
+}
+
+/** One vault at the shipped preset, shared because Argon2 at that cost is slow in pure JS. */
+const policyRecovery = generateRecoveryKey();
+let policyVault: ReturnType<typeof createVaultHeader> | null = null;
+function sharedPolicyVault(): ReturnType<typeof createVaultHeader> {
+  policyVault ??= createVaultHeader(MASTER_PASSWORD, policyRecovery.raw, POLICY_PARAMS);
+  return policyVault;
+}
+
+/** Relabel a header's params so it passes validation (for byte-level serialization tests). */
+function withPolicyParams(header: VaultHeader): VaultHeader {
+  return { ...header, argon2Params: { ...POLICY_PARAMS } };
+}
 
 const MASTER_PASSWORD = 'correct-horse-battery-staple';
 
@@ -114,8 +155,7 @@ describe('unlockVaultWithRecovery', () => {
 
 describe('changeMasterPassword', () => {
   it('should allow unlock with new password after change', async () => {
-    const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const { header, dek } = await sharedPolicyVault();
 
     const newPassword = 'new-master-password-2024';
     const newHeader = await changeMasterPassword(header, dek, newPassword);
@@ -125,8 +165,7 @@ describe('changeMasterPassword', () => {
   });
 
   it('should reject the old password after change', async () => {
-    const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const { header, dek } = await sharedPolicyVault();
 
     const newHeader = await changeMasterPassword(header, dek, 'new-password');
 
@@ -134,8 +173,8 @@ describe('changeMasterPassword', () => {
   });
 
   it('should preserve recovery key wrapping after password change', async () => {
-    const { raw: recoveryRaw, formatted: recoveryFormatted } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const recoveryFormatted = policyRecovery.formatted;
+    const { header, dek } = await sharedPolicyVault();
 
     const newHeader = await changeMasterPassword(header, dek, 'new-password');
 
@@ -144,10 +183,9 @@ describe('changeMasterPassword', () => {
   });
 
   it('should allow upgrading Argon2 parameters', async () => {
-    const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const { header, dek } = await sharedPolicyVault();
 
-    const upgradedParams: Argon2Params = { t: 2, m: 512, p: 1, dkLen: 32 };
+    const upgradedParams: Argon2Params = { t: 3, m: 19_456, p: 1, dkLen: 32 };
     const newHeader = await changeMasterPassword(header, dek, 'new-password', upgradedParams);
 
     expect(newHeader.argon2Params).toEqual(upgradedParams);
@@ -156,26 +194,49 @@ describe('changeMasterPassword', () => {
   });
 
   it('should preserve vaultId through changeMasterPassword', async () => {
-    const { raw: recoveryRaw } = generateRecoveryKey();
-    const result = await createVaultHeader('old-pass', recoveryRaw, TEST_PARAMS);
+    const result = await sharedPolicyVault();
     const newHeader = await changeMasterPassword(result.header, result.dek, 'new-pass');
     expect(newHeader.vaultId).toBe(result.header.vaultId);
   });
 
   it('should generate a new master salt on password change', async () => {
-    const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const { header, dek } = await sharedPolicyVault();
 
     const newHeader = await changeMasterPassword(header, dek, 'another-password');
 
     expect(newHeader.masterSalt).not.toEqual(header.masterSalt);
+  });
+  it('rejects re-wrapping with params below the Argon2 floor (no silent downgrade)', async () => {
+    const header = withPolicyParams(syntheticHeader());
+    const dek = new Uint8Array(KEY_SIZE).fill(7);
+    await expect(
+      changeMasterPassword(header, dek, 'new-password', { t: 1, m: 8192, p: 1, dkLen: 32 }),
+    ).rejects.toThrow('Argon2 t (iterations) must be 2-10, got 1');
+  });
+
+  it('rejects re-wrapping with params above the DoS ceiling', async () => {
+    const header = withPolicyParams(syntheticHeader());
+    const dek = new Uint8Array(KEY_SIZE).fill(7);
+    await expect(
+      changeMasterPassword(header, dek, 'new-password', { t: 2, m: 0xffffffff, p: 1, dkLen: 32 }),
+    ).rejects.toThrow('Argon2 m (memory KiB)');
+  });
+
+  it('rejects re-wrapping when the header carries out-of-bounds params and none are given', async () => {
+    const header = { ...syntheticHeader(), argon2Params: TEST_PARAMS };
+    const dek = new Uint8Array(KEY_SIZE).fill(7);
+    await expect(changeMasterPassword(header, dek, 'new-password')).rejects.toThrow(
+      'Argon2 t (iterations) must be 2-10, got 1',
+    );
   });
 });
 
 describe('serializeVaultHeader / deserializeVaultHeader', () => {
   it('should round-trip serialize → deserialize', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const restored = deserializeVaultHeader(bytes);
@@ -190,7 +251,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should produce deterministic output for the same header', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes1 = serializeVaultHeader(header);
     const bytes2 = serializeVaultHeader(header);
@@ -199,8 +262,8 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
   });
 
   it('should still allow unlock after round-trip', async () => {
-    const { raw: recoveryRaw, formatted: recoveryFormatted } = generateRecoveryKey();
-    const { header, dek } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const recoveryFormatted = policyRecovery.formatted;
+    const { header, dek } = await sharedPolicyVault();
 
     const bytes = serializeVaultHeader(header);
     const restored = deserializeVaultHeader(bytes);
@@ -216,7 +279,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw on unsupported version', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     bytes[0] = 99; // bad version
@@ -226,7 +291,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw on truncated data', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const truncated = bytes.slice(0, 20); // way too short
@@ -236,7 +303,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw when truncated at masterWrappedDEK length', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     // v2: 1 (version) + 1 (vaultId len) + vaultId.length + 16 (masterSalt) + 16 (recoverySalt) + 16 (argon2 params)
@@ -249,7 +318,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw when truncated at masterWrappedDEK data', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const vaultIdLen = new TextEncoder().encode(header.vaultId).length;
@@ -262,7 +333,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw when truncated at recoveryWrappedDEK length', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const vaultIdLen = new TextEncoder().encode(header.vaultId).length;
@@ -277,7 +350,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 
   it('should throw when truncated at recoveryWrappedDEK data', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const vaultIdLen = new TextEncoder().encode(header.vaultId).length;
@@ -292,7 +367,9 @@ describe('serializeVaultHeader / deserializeVaultHeader', () => {
 describe('v2 serialization', () => {
   it('should round-trip vaultId through serialize/deserialize', async () => {
     const { raw: recoveryRaw } = generateRecoveryKey();
-    const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS);
+    const header = withPolicyParams(
+      (await createVaultHeader(MASTER_PASSWORD, recoveryRaw, TEST_PARAMS)).header,
+    );
 
     const bytes = serializeVaultHeader(header);
     const restored = deserializeVaultHeader(bytes);
@@ -309,7 +386,7 @@ describe('v2 serialization', () => {
       vaultId: 'ignored',
       masterSalt: new Uint8Array(SALT_SIZE).fill(0xaa),
       recoverySalt: new Uint8Array(SALT_SIZE).fill(0xbb),
-      argon2Params: TEST_PARAMS,
+      argon2Params: POLICY_PARAMS,
       masterWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x11),
       recoveryWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x22),
     };
@@ -338,7 +415,7 @@ describe('v2 serialization', () => {
       vaultId: 'ignored',
       masterSalt: new Uint8Array(SALT_SIZE).fill(0xaa),
       recoverySalt: new Uint8Array(SALT_SIZE).fill(0xbb),
-      argon2Params: TEST_PARAMS,
+      argon2Params: POLICY_PARAMS,
       masterWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x11),
       recoveryWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x22),
     };
@@ -357,7 +434,7 @@ describe('v2 serialization', () => {
       vaultId: '', // empty
       masterSalt: new Uint8Array(SALT_SIZE).fill(0xaa),
       recoverySalt: new Uint8Array(SALT_SIZE).fill(0xbb),
-      argon2Params: TEST_PARAMS,
+      argon2Params: POLICY_PARAMS,
       masterWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x11),
       recoveryWrappedDEK: new Uint8Array(KEY_SIZE + MANAGED_NONCE_OVERHEAD).fill(0x22),
     };
@@ -412,7 +489,7 @@ describe('v2 serialization', () => {
             vaultId,
             masterSalt,
             recoverySalt,
-            argon2Params: TEST_PARAMS,
+            argon2Params: POLICY_PARAMS,
             masterWrappedDEK,
             recoveryWrappedDEK,
           };
@@ -430,6 +507,104 @@ describe('v2 serialization', () => {
         },
       ),
       { numRuns: 50 },
+    );
+  });
+});
+
+describe('deserializeVaultHeader Argon2 param validation', () => {
+  /** Overwrite the 4 uint32 LE params in serialized v2 bytes. */
+  function withRawParams(bytes: Uint8Array, vaultIdLen: number, params: number[]): Uint8Array {
+    const out = bytes.slice();
+    const view = new DataView(out.buffer);
+    const offset = 1 + 1 + vaultIdLen + SALT_SIZE + SALT_SIZE;
+    params.forEach((v, i) => view.setUint32(offset + i * 4, v, true));
+    return out;
+  }
+
+  const header = syntheticHeader();
+  const vaultIdLen = new TextEncoder().encode(header.vaultId).length;
+  const bytes = serializeVaultHeader(header);
+
+  it('accepts every preset that has ever shipped (no existing vault is locked out)', () => {
+    for (const params of [
+      { t: 2, m: 19_456, p: 1, dkLen: 32 },
+      { t: 3, m: 65_536, p: 4, dkLen: 32 },
+    ]) {
+      const restored = deserializeVaultHeader(serializeVaultHeader(syntheticHeader(params)));
+      expect(restored.argon2Params).toEqual(params);
+      const restoredV1 = deserializeVaultHeader(serializeVaultHeaderV1(syntheticHeader(params)));
+      expect(restoredV1.argon2Params).toEqual(params);
+    }
+  });
+
+  it('rejects a tampered header requesting ~4 TiB of memory (unlock-time DoS)', () => {
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [2, 0xffffffff, 1, 32])),
+    ).toThrow('Argon2 m (memory KiB) must be 19456-262144, got 4294967295');
+  });
+
+  it('rejects a tampered header with a huge iteration or lane count', () => {
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [0xffffffff, 19_456, 1, 32])),
+    ).toThrow('Argon2 t (iterations)');
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [2, 19_456, 0xffff, 32])),
+    ).toThrow('Argon2 p (parallelism)');
+  });
+
+  it('rejects zero / sub-floor params and a wrong dkLen', () => {
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [0, 19_456, 1, 32])),
+    ).toThrow('Argon2 t');
+    expect(() => deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [2, 256, 1, 32]))).toThrow(
+      'Argon2 m',
+    );
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [2, 19_456, 0, 32])),
+    ).toThrow('Argon2 p');
+    expect(() =>
+      deserializeVaultHeader(withRawParams(bytes, vaultIdLen, [2, 19_456, 1, 16])),
+    ).toThrow('Argon2 dkLen');
+  });
+
+  it('validates v1 headers too', () => {
+    const v1 = serializeVaultHeaderV1(syntheticHeader({ t: 2, m: 0x7fffffff, p: 1, dkLen: 32 }));
+    expect(() => deserializeVaultHeader(v1)).toThrow('Argon2 m (memory KiB)');
+  });
+
+  it('property: any out-of-bounds uint32 param is rejected, in-bounds params round-trip', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 0xffffffff }),
+        fc.integer({ min: 0, max: 0xffffffff }),
+        fc.integer({ min: 0, max: 0xffffffff }),
+        (t, m, p) => {
+          const tampered = withRawParams(bytes, vaultIdLen, [t, m, p, 32]);
+          const inBounds = t >= 2 && t <= 10 && m >= 19_456 && m <= 262_144 && p >= 1 && p <= 4;
+          if (inBounds) {
+            expect(deserializeVaultHeader(tampered).argon2Params).toEqual({ t, m, p, dkLen: 32 });
+          } else {
+            expect(() => deserializeVaultHeader(tampered)).toThrow(/^Argon2 [tmp] /);
+          }
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it('property: in-bounds params always round-trip', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 2, max: 10 }),
+        fc.integer({ min: 19_456, max: 262_144 }),
+        fc.integer({ min: 1, max: 4 }),
+        (t, m, p) => {
+          const params = { t, m, p, dkLen: 32 };
+          const restored = deserializeVaultHeader(serializeVaultHeader(syntheticHeader(params)));
+          expect(restored.argon2Params).toEqual(params);
+        },
+      ),
+      { numRuns: 200 },
     );
   });
 });

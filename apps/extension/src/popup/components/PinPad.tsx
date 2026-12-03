@@ -1,23 +1,41 @@
 import React, { useState } from 'react';
+import { PIN_MIN_LENGTH } from '@keykeykey/core/pin';
 import { useTheme } from '../../lib/theme.js';
 
 interface PinPadProps {
   onSubmit: (pin: string) => void;
+  /** Digit count of the PIN; the pad submits when it is reached. */
   maxLength?: number;
   error?: string;
+  /** Ignore input, e.g. while the submitted PIN is being verified. */
+  disabled?: boolean;
 }
 
-export function PinPad({ onSubmit, maxLength = 6, error }: PinPadProps) {
+export function PinPad({
+  onSubmit,
+  maxLength = PIN_MIN_LENGTH,
+  error,
+  disabled = false,
+}: PinPadProps) {
   const { theme } = useTheme();
   const [pin, setPin] = useState('');
 
   const addDigit = (d: string) => {
+    if (disabled || pin.length >= maxLength) return;
     const next = pin + d;
-    setPin(next);
-    if (next.length >= maxLength) onSubmit(next);
+    if (next.length < maxLength) {
+      setPin(next);
+      return;
+    }
+    // Submit exactly maxLength digits, then start over so a retry after a
+    // wrong PIN is not appended to the failed one.
+    setPin('');
+    onSubmit(next);
   };
 
-  const backspace = () => setPin(pin.slice(0, -1));
+  const backspace = () => {
+    if (!disabled) setPin(pin.slice(0, -1));
+  };
 
   return (
     <div style={{ textAlign: 'center' }}>
@@ -67,6 +85,8 @@ export function PinPad({ onSubmit, maxLength = 6, error }: PinPadProps) {
             <button
               key={i}
               onClick={() => (d === '←' ? backspace() : addDigit(d))}
+              disabled={disabled}
+              aria-label={d === '←' ? 'Delete digit' : undefined}
               style={{
                 padding: `${theme.spacing.sm}px`,
                 fontSize: theme.typography.sizes.lg,
@@ -74,7 +94,8 @@ export function PinPad({ onSubmit, maxLength = 6, error }: PinPadProps) {
                 border: `1px solid ${theme.colors.border}`,
                 borderRadius: theme.radii.sm,
                 color: theme.colors.text,
-                cursor: 'pointer',
+                cursor: disabled ? 'not-allowed' : 'pointer',
+                opacity: disabled ? 0.6 : 1,
               }}
             >
               {d}

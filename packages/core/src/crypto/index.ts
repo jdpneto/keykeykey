@@ -52,3 +52,6 @@ export {
   deserializeVaultHeader,
 } from './vault-header.js';
 export type { VaultHeader, CreateVaultResult } from './vault-header.js';
+
+// Argon2id parameter bounds (shared by vault header, sync blob, encrypted backups)
+export { ARGON2_PARAM_LIMITS, validateArgon2Params } from './argon2-params.js';

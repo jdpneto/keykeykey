@@ -36,9 +36,7 @@ const SHARED_KEYCHAIN_OPTIONS: SecureStore.SecureStoreOptions | undefined = (() 
 
 // Pre-patch builds stored items in the app-private keychain group (no access
 // group specified). After the patch ships, shared-group reads return null for
-// those legacy items. `migrateAndLoad` transparently fills the gap: read from
-// shared, fall through to the legacy app-private group, and copy-forward any
-// orphan it finds. One-shot per install; the old entry is deleted after copy.
+// those legacy items. `migrateAndLoad` transparently fills the gap.
 // Non-destructive migration: read from shared, fall back to legacy app-private
 // if absent, and best-effort copy forward. We NEVER delete the legacy copy —
 // a silently-failing shared-group write followed by a legacy delete can brick
@@ -77,9 +75,15 @@ async function migrateAndLoad(
   return legacyValue;
 }
 
-// Writes to both the shared group (for the appex) AND the legacy app-private
-// group (for this app's ongoing reads). Keeps both in sync so either path is
-// authoritative — if one write fails the other still has the value.
+// Writes to the shared group (for the appex) and again without an access
+// group (the "mirror"). Where the mirror lands depends on the build: on a
+// paid-team build the shared group is the first `keychain-access-groups`
+// entry and therefore the default group, so the mirror write hits the same
+// shared item, and expo-secure-store's SecItemUpdate fallback (no access group
+// in the query) also rewrites any legacy copy that pre-shared-group builds
+// left in the `$(AppIdentifierPrefix)$(CFBundleIdentifier)` group. Without
+// the entitlement there is only the app's own group and both writes are the
+// same. The mirror is best-effort: if it fails the shared write still holds.
 async function saveShared(
   key: string,
   value: string,
@@ -107,20 +111,59 @@ async function deleteShared(
   }
 }
 
+// iOS keychain accessibility for items that must never leave this device.
+// Besides `pin_data` and `pin_attempts`, the quick-unlock flags
+// (`biometric_enabled`, `quick_unlock_prompt_shown`) and the biometric
+// fingerprint are device-only: they describe device-only secrets, and a copy
+// restored onto a new phone without them would claim Face ID is on (sending
+// the AutoFill extension to a Face ID prompt for a key that is not there) or
+// that quick unlock was already offered (so the restored app never offers to
+// set up a PIN or Face ID again).
+// expo-secure-store defaults to kSecAttrAccessibleWhenUnlocked, which is
+// *migratable*: the item goes into encrypted Finder backups, iCloud Backup and
+// device-to-device migration. `pin_data` is a DEK wrapped under a short PIN, so
+// a copy that leaves the device can be brute-forced offline (audit finding L3,
+// docs/PQC_AUDIT_2026-12-03.md). ThisDeviceOnly items are still readable by
+// the CredentialProvider appex: accessibility is independent of the
+// kSecAttrAccessGroup the two processes share, and the appex runs only while
+// the device is unlocked. Android ignores `keychainAccessible`.
+//
+// `vault_header` deliberately stays migratable. It is protected only by the
+// master password (the same wrapping that goes to the WebDAV server in
+// vault.enc), and a backup restore onto a new phone needs it to open the
+// restored App Group database; making it device-only would lock those users
+// out of their vault.
+const DEVICE_ONLY_OPTIONS: SecureStore.SecureStoreOptions = {
+  keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+};
+
 const VAULT_HEADER_KEY = 'vault_header';
 const BIOMETRIC_DEK_KEY = 'biometric_dek';
 const BIOMETRIC_ENABLED_FLAG_KEY = 'biometric_enabled';
-// Non-protected mirror of the fingerprint of the DEK wrapped inside
-// `biometric_dek`. The biometric_dek item itself is ACL-protected
-// (`.biometryCurrentSet`) so reading it triggers a Face ID prompt, which we
-// cannot do during a silent master-password unlock. This sibling key is
-// plain (non-biometric) and lets the main app check identity without
-// authentication. SHA-256 fingerprints are not secrets.
+// Mirror of the fingerprint of the DEK wrapped inside `biometric_dek`. The
+// biometric_dek item itself is ACL-protected (`.biometryCurrentSet`) so
+// reading it triggers a Face ID prompt, which we cannot do during a silent
+// master-password unlock. This sibling key has no ACL, so the main app can
+// check identity without authentication. It is written without an explicit
+// access group, so it lands in the first entitled group: the shared group on
+// paid-team builds (where the AutoFill extension could read it), the app's own
+// group otherwise. It is an 8-byte SHA-256 prefix of a random 256-bit key and
+// reveals nothing usable about the DEK; it is device-only because the DEK it
+// describes never leaves the device either.
 const BIOMETRIC_DEK_FINGERPRINT_KEY = 'biometric_dek_fingerprint';
 const VAULT_SETUP_KEY = 'vault_setup_complete';
 const PIN_DATA_KEY = 'pin_data';
 const PIN_ATTEMPTS_KEY = 'pin_attempts';
 const QUICK_UNLOCK_PROMPT_KEY = 'quick_unlock_prompt_shown';
+// Set once this device has seen `pin_data` in the shared keychain group. From
+// then on a missing shared copy means it was deleted (see `loadPinData`), not
+// that it was never copied forward. Device-only, like `pin_data` itself.
+const PIN_DATA_SHARED_MARKER_KEY = 'pin_data_in_shared_group';
+// Set once this device's keychain items have been rewritten as device-only.
+// The marker is device-only too: a backup restored onto a new phone carries
+// neither the marker nor the device-only items, and an old backup that still
+// holds migratable copies gets migrated again on first launch.
+const KEYCHAIN_DEVICE_ONLY_MIGRATION_KEY = 'keychain_device_only_v1';
 
 // --- SecureStore helpers (small sensitive data) ---
 
@@ -146,8 +189,10 @@ export async function saveBiometricDEK(dekBase64: string): Promise<void> {
   // items with a shape (Data-encoded account + "app:auth" service) that
   // silently fails to land in a shared access group on iOS 26. The native
   // path mirrors Bitwarden iOS exactly — single generic-password item with
-  // plain-string account "biometric_dek" + ACL(.biometryCurrentSet) +
-  // kSecAttrAccessible, replaced by the native module.
+  // plain-string account "biometric_dek" and a SecAccessControl of
+  // (.biometryCurrentSet, kSecAttrAccessibleWhenUnlockedThisDeviceOnly).
+  // kSecAttrAccessible is NOT set separately: the access control already
+  // carries the protection class. The native module replaces the item.
   if (Platform.OS === 'ios') {
     const ok = await saveBiometricDEKNative(dekBase64);
     if (ok) return;
@@ -187,7 +232,7 @@ export async function deleteBiometricDEK(): Promise<void> {
 }
 
 export async function saveBiometricDEKFingerprint(fingerprint: string): Promise<void> {
-  await SecureStore.setItemAsync(BIOMETRIC_DEK_FINGERPRINT_KEY, fingerprint);
+  await SecureStore.setItemAsync(BIOMETRIC_DEK_FINGERPRINT_KEY, fingerprint, DEVICE_ONLY_OPTIONS);
 }
 
 export async function loadBiometricDEKFingerprint(): Promise<string | null> {
@@ -201,7 +246,7 @@ export async function loadBiometricDEKFingerprint(): Promise<string | null> {
 // and can be read silently.
 export async function setBiometricEnabledFlag(enabled: boolean): Promise<void> {
   if (enabled) {
-    await SecureStore.setItemAsync(BIOMETRIC_ENABLED_FLAG_KEY, 'true');
+    await SecureStore.setItemAsync(BIOMETRIC_ENABLED_FLAG_KEY, 'true', DEVICE_ONLY_OPTIONS);
   } else {
     await SecureStore.deleteItemAsync(BIOMETRIC_ENABLED_FLAG_KEY);
   }
@@ -215,11 +260,95 @@ export async function isBiometricEnabled(): Promise<boolean> {
 // --- PIN data ---
 
 export async function savePinData(data: string): Promise<void> {
-  await saveShared(PIN_DATA_KEY, data);
+  await saveShared(PIN_DATA_KEY, data, DEVICE_ONLY_OPTIONS);
 }
 
+// The AutoFill extension enforces its own PIN lockout by deleting `pin_data`
+// and `pin_attempts`, but only in the shared group: it is not entitled to the
+// main app's bundle-ID group, where builds from before the shared group left a
+// legacy copy (kept in sync by every mirror write, see `saveShared`). Without
+// a guard, `migrateAndLoad` would find that legacy copy, copy it forward and
+// turn the PIN back on, handing whoever holds the unlocked phone a fresh set
+// of guesses. So once this device has seen `pin_data` in the shared group, a
+// missing shared copy means the PIN was deleted: purge every remaining copy
+// (deleteShared's second delete has no access group and matches them all)
+// instead of copying one forward. A lockout that happened before this build
+// first ran cannot be told apart from a never-migrated PIN and is still
+// copied forward.
 export async function loadPinData(): Promise<string | null> {
-  return migrateAndLoad(PIN_DATA_KEY);
+  if (Platform.OS !== 'ios' || !SHARED_KEYCHAIN_OPTIONS) {
+    return migrateAndLoad(PIN_DATA_KEY, DEVICE_ONLY_OPTIONS);
+  }
+  const sharedOptions = { ...DEVICE_ONLY_OPTIONS, ...SHARED_KEYCHAIN_OPTIONS };
+  // Check the marker first, so no failure mode of the shared read can fall
+  // through to the legacy copy once this device is known to be migrated: a
+  // failed read is "unknown" and reported as no PIN (the user falls back to
+  // the master password), never as a reason to copy the legacy PIN forward.
+  if (await isPinDataSharedMarked()) {
+    let sharedValue: string | null;
+    try {
+      sharedValue = await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions);
+    } catch (err) {
+      console.warn('[storage] shared keychain read failed for pin_data:', err);
+      return null;
+    }
+    if (sharedValue === null) {
+      await purgeDeletedPin();
+      return null;
+    }
+    return sharedValue;
+  }
+  let sharedValue: string | null = null;
+  try {
+    sharedValue = await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions);
+  } catch (err) {
+    console.warn('[storage] shared keychain read failed for pin_data:', err);
+  }
+  if (sharedValue !== null) {
+    await markPinDataShared();
+    return sharedValue;
+  }
+  const value = await migrateAndLoad(PIN_DATA_KEY, DEVICE_ONLY_OPTIONS);
+  if (value !== null) {
+    // Only trust the copy-forward once it reads back from the shared group;
+    // a silently dropped write must leave the legacy fallback in place.
+    try {
+      if ((await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions)) === value) {
+        await markPinDataShared();
+      }
+    } catch {
+      /* retried on the next load */
+    }
+  }
+  return value;
+}
+
+async function isPinDataSharedMarked(): Promise<boolean> {
+  try {
+    return (await SecureStore.getItemAsync(PIN_DATA_SHARED_MARKER_KEY)) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+async function markPinDataShared(): Promise<void> {
+  try {
+    if (await isPinDataSharedMarked()) return;
+    await SecureStore.setItemAsync(PIN_DATA_SHARED_MARKER_KEY, 'true', DEVICE_ONLY_OPTIONS);
+  } catch (err) {
+    console.warn('[storage] could not record pin_data shared marker:', err);
+  }
+}
+
+async function purgeDeletedPin(): Promise<void> {
+  for (const key of [PIN_DATA_KEY, PIN_ATTEMPTS_KEY]) {
+    try {
+      await deleteShared(key);
+    } catch (err) {
+      // Still report no PIN; the marker stays, so the next load retries.
+      console.warn(`[storage] could not purge legacy ${key}:`, err);
+    }
+  }
 }
 
 export async function deletePinData(): Promise<void> {
@@ -229,11 +358,42 @@ export async function deletePinData(): Promise<void> {
 // --- PIN attempt counter ---
 
 export async function savePinAttempts(remaining: number): Promise<void> {
-  await saveShared(PIN_ATTEMPTS_KEY, String(remaining));
+  await saveShared(PIN_ATTEMPTS_KEY, String(remaining), DEVICE_ONLY_OPTIONS);
 }
 
+// Once `pin_data` is known to live in the shared group, the shared counter
+// wins: the AutoFill extension decrements it there, so a legacy copy next to
+// it can only hold a stale, higher count. A missing shared counter is decided
+// by the shared `pin_data`: if that is gone too, the extension locked the PIN
+// out (`loadPinData` purges both). If the PIN is still there, the counter was
+// simply never copied forward from a pre-shared-group build, so the legacy
+// count is carried over rather than reset to a full set of attempts. If the
+// keychain cannot be read, report a single remaining attempt: the caller has
+// already rejected the PIN, a failed guess must still use up an attempt, and
+// with one left it reaches the lockout and deletes the PIN (fail closed).
 export async function loadPinAttempts(): Promise<number | null> {
-  const val = await migrateAndLoad(PIN_ATTEMPTS_KEY);
+  if (Platform.OS === 'ios' && SHARED_KEYCHAIN_OPTIONS && (await isPinDataSharedMarked())) {
+    const sharedOptions = { ...DEVICE_ONLY_OPTIONS, ...SHARED_KEYCHAIN_OPTIONS };
+    let val: string | null;
+    try {
+      val = await SecureStore.getItemAsync(PIN_ATTEMPTS_KEY, sharedOptions);
+      if (val === null && (await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions)) !== null) {
+        val = await SecureStore.getItemAsync(PIN_ATTEMPTS_KEY, DEVICE_ONLY_OPTIONS);
+        if (val !== null) {
+          try {
+            await SecureStore.setItemAsync(PIN_ATTEMPTS_KEY, val, sharedOptions);
+          } catch (err) {
+            console.warn('[storage] migration copy of pin_attempts failed:', err);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[storage] keychain read failed for pin_attempts:', err);
+      return 1;
+    }
+    return val !== null ? parseInt(val, 10) : null;
+  }
+  const val = await migrateAndLoad(PIN_ATTEMPTS_KEY, DEVICE_ONLY_OPTIONS);
   return val !== null ? parseInt(val, 10) : null;
 }
 
@@ -241,11 +401,87 @@ export async function deletePinAttempts(): Promise<void> {
   await deleteShared(PIN_ATTEMPTS_KEY);
 }
 
+// --- One-shot keychain accessibility migration (iOS) ---
+
+// Re-save one shared+mirrored item as device-only. The shared-group copy is
+// canonical, exactly as in `migrateAndLoad`. On a paid-team build the shared
+// group is the default group, so the "mirror" is either that same item or a
+// legacy copy that pre-shared-group builds left in the bundle-ID group. The
+// AutoFill appex rewrites `pin_attempts` in the shared group only, so such a
+// legacy copy can hold a stale, higher count that must never be written back
+// over it. The second, group-less write goes through SecItemUpdate with no
+// access group, which rewrites the class of every copy, legacy ones included.
+// Unlike `saveShared`, a failed mirror write throws, so the caller retries
+// next launch instead of leaving a migratable copy behind.
+async function resaveSharedDeviceOnly(key: string): Promise<void> {
+  const sharedOptions = { ...DEVICE_ONLY_OPTIONS, ...SHARED_KEYCHAIN_OPTIONS };
+  let value = await SecureStore.getItemAsync(key, sharedOptions);
+  if (value === null) {
+    // Same lockout rule as `loadPinData` / `loadPinAttempts`: once `pin_data`
+    // has been seen in the shared group and is now missing there, the AutoFill
+    // extension deleted it. Purge the leftover legacy copies instead of
+    // copying one forward. While the shared PIN still exists, a legacy-only
+    // `pin_attempts` is a pre-shared-group counter and is carried over below.
+    if (
+      SHARED_KEYCHAIN_OPTIONS &&
+      (await isPinDataSharedMarked()) &&
+      (await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions)) === null
+    ) {
+      await deleteShared(key);
+      return;
+    }
+    value = await SecureStore.getItemAsync(key, DEVICE_ONLY_OPTIONS);
+  }
+  if (value === null) return;
+  // expo-secure-store's set() hits errSecDuplicateItem for an existing item
+  // and falls through to SecItemUpdate, which rewrites kSecAttrAccessible
+  // whenever `keychainAccessible` is passed (SecureStoreModule.swift
+  // update()). No delete-then-add window in which the PIN could be lost.
+  await SecureStore.setItemAsync(key, value, sharedOptions);
+  await SecureStore.setItemAsync(key, value, DEVICE_ONLY_OPTIONS);
+}
+
+/**
+ * Rewrite keychain items that older builds stored as migratable
+ * (kSecAttrAccessibleWhenUnlocked) as WHEN_UNLOCKED_THIS_DEVICE_ONLY, keeping
+ * their values. Runs once per device; a failure (e.g. the keychain is
+ * unavailable because the app launched while the device was locked) is
+ * logged and retried on the next launch. Never throws. No-op off iOS.
+ *
+ * This only changes the items on this device. Encrypted Finder backups,
+ * iCloud backups and device-to-device transfers made before the upgrade still
+ * hold the migratable `pin_data`, which wraps the current vault DEK under a
+ * short PIN. Changing or removing the PIN does not help, because the DEK stays
+ * the same; only rotating the vault DEK makes those copies useless (residual
+ * risk recorded under L3 in docs/PQC_AUDIT_2026-12-03.md).
+ */
+export async function migrateKeychainAccessibility(): Promise<void> {
+  if (Platform.OS !== 'ios') return;
+  try {
+    if ((await SecureStore.getItemAsync(KEYCHAIN_DEVICE_ONLY_MIGRATION_KEY)) === 'done') return;
+
+    await resaveSharedDeviceOnly(PIN_DATA_KEY);
+    await resaveSharedDeviceOnly(PIN_ATTEMPTS_KEY);
+    for (const key of [
+      BIOMETRIC_DEK_FINGERPRINT_KEY,
+      BIOMETRIC_ENABLED_FLAG_KEY,
+      QUICK_UNLOCK_PROMPT_KEY,
+    ]) {
+      const value = await SecureStore.getItemAsync(key);
+      if (value !== null) await SecureStore.setItemAsync(key, value, DEVICE_ONLY_OPTIONS);
+    }
+
+    await SecureStore.setItemAsync(KEYCHAIN_DEVICE_ONLY_MIGRATION_KEY, 'done', DEVICE_ONLY_OPTIONS);
+  } catch (err) {
+    console.warn('[storage] keychain accessibility migration failed; will retry:', err);
+  }
+}
+
 // --- Quick unlock prompt flag ---
 
 export async function setQuickUnlockPromptShown(shown: boolean): Promise<void> {
   if (shown) {
-    await SecureStore.setItemAsync(QUICK_UNLOCK_PROMPT_KEY, 'true');
+    await SecureStore.setItemAsync(QUICK_UNLOCK_PROMPT_KEY, 'true', DEVICE_ONLY_OPTIONS);
   } else {
     await SecureStore.deleteItemAsync(QUICK_UNLOCK_PROMPT_KEY);
   }

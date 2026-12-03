@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useTheme } from '../../../lib/theme.js';
 import { sendMessage } from '../../hooks/useMessage.js';
-import type { Settings, SyncStatus } from '../../../lib/messages.js';
+import type { Settings, SyncStatus, VaultStatusResponse } from '../../../lib/messages.js';
 import { UploadIcon, DownloadIcon } from '../../components/icons/index.js';
 import { AutoLockSettings } from './AutoLockSettings.js';
 import { PinSettings } from './PinSettings.js';
@@ -26,6 +26,7 @@ export function SettingsScreen({ onBack, onRefresh, onNavigate }: SettingsScreen
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [hasPIN, setHasPIN] = useState(false);
+  const [pinNeedsReentry, setPinNeedsReentry] = useState(false);
   const [locking, setLocking] = useState(false);
   const [error, setError] = useState('');
 
@@ -36,14 +37,14 @@ export function SettingsScreen({ onBack, onRefresh, onNavigate }: SettingsScreen
         const [settingsResult, syncResult, statusResult] = await Promise.all([
           sendMessage<Settings>({ type: 'GET_SETTINGS' }),
           sendMessage<SyncStatus>({ type: 'GET_SYNC_STATUS' }),
-          sendMessage<{ status: string; hasPIN: boolean }>({ type: 'GET_STATUS' }),
+          sendMessage<VaultStatusResponse>({ type: 'GET_STATUS' }),
         ]);
         const raw = settingsResult as { settings?: Settings; error?: string } & Settings;
         const s: Settings & { error?: string } = raw.settings
           ? { ...raw.settings, error: raw.error }
           : (raw as Settings & { error?: string });
         const sync = syncResult as SyncStatus & { error?: string };
-        const st = statusResult as { hasPIN?: boolean; error?: string };
+        const st = statusResult as Partial<VaultStatusResponse> & { error?: string };
         if (!s.error) {
           setSettings(s);
           if (s.autoLockMode) {
@@ -55,6 +56,7 @@ export function SettingsScreen({ onBack, onRefresh, onNavigate }: SettingsScreen
         }
         if (!st.error && st.hasPIN !== undefined) {
           setHasPIN(st.hasPIN);
+          setPinNeedsReentry(st.pinNeedsReentry === true);
         }
       } finally {
         setLoading(false);
@@ -355,7 +357,11 @@ export function SettingsScreen({ onBack, onRefresh, onNavigate }: SettingsScreen
         {/* PIN / Security */}
         <PinSettings
           hasPIN={hasPIN}
-          onPinChanged={setHasPIN}
+          pinNeedsReentry={pinNeedsReentry}
+          onPinChanged={(armed) => {
+            setHasPIN(armed);
+            setPinNeedsReentry(false);
+          }}
           onError={setError}
           inputStyle={inputStyle}
           labelStyle={labelStyle}

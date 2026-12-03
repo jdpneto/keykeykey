@@ -4,7 +4,7 @@
 
 import { randomBytes } from '@noble/hashes/utils.js';
 import { deriveKEK } from '../../crypto/kdf.js';
-import { SALT_SIZE, KEY_SIZE } from '../../crypto/constants.js';
+import { SALT_SIZE } from '../../crypto/constants.js';
 import type { Argon2Params } from '../../crypto/constants.js';
 
 // ---------------------------------------------------------------------------
@@ -37,21 +37,7 @@ export async function deriveMEK(
 // ---------------------------------------------------------------------------
 
 /**
- * Validate Argon2id parameters are within acceptable bounds.
- *
- * @throws {Error} If any parameter is out of bounds.
+ * Re-exported from the crypto module so the sync preamble, the vault header
+ * and encrypted backups share one Argon2id bounds policy.
  */
-export function validateArgon2Params(params: Argon2Params): void {
-  if (params.t < 1 || params.t > 10) {
-    throw new Error(`Argon2 t (iterations) must be 1-10, got ${params.t}`);
-  }
-  if (params.m < 8192 || params.m > 262144) {
-    throw new Error(`Argon2 m (memory KiB) must be 8192-262144, got ${params.m}`);
-  }
-  if (params.p < 1 || params.p > 16) {
-    throw new Error(`Argon2 p (parallelism) must be 1-16, got ${params.p}`);
-  }
-  if (params.dkLen !== KEY_SIZE) {
-    throw new Error(`Argon2 dkLen must be ${KEY_SIZE}, got ${params.dkLen}`);
-  }
-}
+export { validateArgon2Params } from '../../crypto/argon2-params.js';

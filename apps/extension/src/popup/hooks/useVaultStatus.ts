@@ -7,6 +7,9 @@ export function useVaultStatus() {
   const [status, setStatus] = useState<VaultStatusResponse>({
     status: 'loading',
     hasPIN: false,
+    pinLength: null,
+    pinNeedsReentry: false,
+    promptPinReentry: false,
     itemCount: 0,
   });
 

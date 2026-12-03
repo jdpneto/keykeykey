@@ -29,15 +29,22 @@ export type Argon2Params = {
  */
 export const ARGON2_PRESETS = {
   /** Desktop: unified with mobile/browser for cross-platform sync compatibility.
-   *  Native Argon2 implementations (argon2kt, Argon2Swift, rust argon2) produce
-   *  different outputs than pure-JS @noble/hashes at higher parameter levels.
-   *  Using the same params everywhere ensures MEK derivation is consistent. */
+   *  Argon2id is deterministic, so any parameter set *should* derive the same
+   *  key on every implementation. An earlier note here claimed the native ones
+   *  diverge from @noble/hashes at higher parameters; that was never reproduced
+   *  — the desktop Rust KAT (`test_argon2id_known_answer_vectors`, which
+   *  includes t=3 / p=4) matches noble byte for byte. What is still missing is
+   *  a multi-preset KAT run in CI for react-native-argon2, Swift (libsodium)
+   *  and Kotlin, so every platform keeps this single preset until those exist
+   *  (PQC audit 2026-12-03, L4/L16). Bounds: see `argon2-params.ts`. */
   desktop: { t: 2, m: 19_456, p: 1, dkLen: 32 } satisfies Argon2Params,
   /** Mobile: 19 MiB, 2 iterations, 1 thread (OWASP minimum) */
   mobile: { t: 2, m: 19_456, p: 1, dkLen: 32 } satisfies Argon2Params,
   /** Browser extension: same as mobile */
   browser: { t: 2, m: 19_456, p: 1, dkLen: 32 } satisfies Argon2Params,
-  /** PIN quick-unlock: same as mobile/browser. Low-entropy PIN is protected by attempt lockout, not KDF alone. */
+  /** PIN quick-unlock: same as mobile/browser. A PIN has too little entropy for any KDF cost to
+   *  stop an offline guess, and the attempt lockout only limits guesses made through the app UI.
+   *  The PIN-wrapped DEK is protected by where it is kept (memory-only storage or an OS keystore). */
   pin: { t: 2, m: 19_456, p: 1, dkLen: 32 } satisfies Argon2Params,
 } as const;
 

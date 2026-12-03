@@ -85,9 +85,10 @@ export { ENABLED_SYNC_PROVIDERS, isSyncProviderEnabled } from './config/enabled-
 export { SyncLifecycle } from './lifecycle/sync-lifecycle.js';
 export type { PlatformStorage, StoredItem } from './lifecycle/platform-storage.js';
 export type { SyncLifecycleCallbacks, SubscribableSyncStore } from './lifecycle/sync-lifecycle.js';
-export { restoreFromCloud, checkCloudConflict } from './lifecycle/restore.js';
+export { restoreFromCloud, checkCloudConflict, decryptRemoteItems } from './lifecycle/restore.js';
 export type {
   RestoreFromCloudResult,
+  DecryptedRemoteItem,
   RestoreProgressEvent,
   CloudConflictResult,
 } from './lifecycle/restore.js';

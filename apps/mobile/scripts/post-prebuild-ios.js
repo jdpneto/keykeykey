@@ -17,7 +17,6 @@ const path = require('node:path');
 
 const repoMobile = path.resolve(__dirname, '..');
 const podfile = path.join(repoMobile, 'ios', 'Podfile');
-const pbxproj = path.join(repoMobile, 'ios', 'KeyKeyKey.xcodeproj', 'project.pbxproj');
 
 if (!fs.existsSync(podfile)) {
   console.log('[post-prebuild-ios] no Podfile at ' + podfile + ', skipping');

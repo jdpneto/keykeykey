@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createFetchProxy, type FetchProxyDeps } from '../fetch-proxy';
 import { fromBase64, toBase64 } from '@keykeykey/core/utils';
 
@@ -271,56 +271,85 @@ describe('createFetchProxy', () => {
     });
   });
 
-  describe('scheme downgrade detection', () => {
-    let warnSpy: ReturnType<typeof vi.spyOn>;
+  describe('Rust errors', () => {
+    const TLS13_ERROR =
+      'The WebDAV server must support TLS 1.3. KeyKeyKey Desktop only connects over TLS 1.3 ' +
+      '(required for post-quantum key exchange), and this server refused it or only offered an ' +
+      'older TLS version. Enable TLS 1.3 on the server or its reverse proxy, then try again. ' +
+      '(received fatal alert: ProtocolVersion)';
 
-    beforeEach(() => {
-      warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    });
-
-    it('sets the flag and warns once when the proxy reports a downgrade', async () => {
-      const { proxy } = makeProxy(null, () => ({
-        status: 200,
-        headers: { 'x-keykeykey-scheme-downgrade': 'true' },
-        body_b64: '',
-        body_text: '',
-      }));
+    it('rejects with a TypeError carrying the Rust message (e.g. TLS 1.3 required)', async () => {
+      // Tauri rejects invoke with the bare Rust error string.
+      const { proxy } = makeProxy(null, () => Promise.reject(TLS13_ERROR));
       await proxy.setUrlPrefix('https://example.com/');
-      expect(proxy.wasSchemeDowngradeDetected()).toBe(false);
-      await proxy.proxiedFetch('https://example.com/a');
-      expect(proxy.wasSchemeDowngradeDetected()).toBe(true);
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-
-      // Subsequent downgrade events do NOT spam the console.
-      await proxy.proxiedFetch('https://example.com/b');
-      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const err = await proxy.proxiedFetch('https://example.com/a').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(TypeError);
+      expect((err as Error).message).toBe(TLS13_ERROR);
     });
 
-    it('strips the internal downgrade header from the response headers', async () => {
+    it('keeps Error rejections as they are', async () => {
+      const original = new Error('boom');
+      const { proxy } = makeProxy(null, () => Promise.reject(original));
+      await proxy.setUrlPrefix('https://example.com/');
+      await expect(proxy.proxiedFetch('https://example.com/a')).rejects.toBe(original);
+    });
+
+    it('passes server headers through untouched', async () => {
       const { proxy } = makeProxy(null, () => ({
         status: 200,
-        headers: { 'x-keykeykey-scheme-downgrade': 'true', 'content-type': 'text/plain' },
+        headers: { 'x-custom': '1', 'content-type': 'text/plain' },
         body_b64: '',
         body_text: '',
       }));
       await proxy.setUrlPrefix('https://example.com/');
       const res = await proxy.proxiedFetch('https://example.com/a');
-      expect(res.headers.get('x-keykeykey-scheme-downgrade')).toBeNull();
+      expect(res.headers.get('x-custom')).toBe('1');
       expect(res.headers.get('content-type')).toBe('text/plain');
     });
 
-    it('clearSchemeDowngradeFlag resets the flag', async () => {
-      const { proxy } = makeProxy(null, () => ({
-        status: 200,
-        headers: { 'x-keykeykey-scheme-downgrade': 'true' },
-        body_b64: '',
-        body_text: '',
-      }));
-      await proxy.setUrlPrefix('https://example.com/');
-      await proxy.proxiedFetch('https://example.com/a');
-      expect(proxy.wasSchemeDowngradeDetected()).toBe(true);
-      proxy.clearSchemeDowngradeFlag();
-      expect(proxy.wasSchemeDowngradeDetected()).toBe(false);
+    it('fails closed when Rust rejects the prefix: requests still go to Rust, never baseFetch', async () => {
+      const { proxy, invoke, baseFetch } = makeProxy();
+      invoke.mockImplementation(async (cmd: string) => {
+        if (cmd === 'set_sync_url_prefix') throw 'WebDAV sync requires HTTPS for security.';
+        if (cmd === 'http_proxy') throw 'HTTP proxy not configured — set a sync URL first';
+        return undefined;
+      });
+      await expect(proxy.setUrlPrefix('http://dav.example.com/')).rejects.toThrow(/HTTPS/);
+      await expect(proxy.proxiedFetch('http://dav.example.com/x')).rejects.toThrow(
+        /not configured/,
+      );
+      expect(baseFetch).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('url prefix errors', () => {
+    it('remembers why Rust refused the prefix, and forgets it once a prefix is accepted', async () => {
+      const { proxy, invoke } = makeProxy();
+      expect(proxy.getUrlPrefixError()).toBeNull();
+      invoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === 'set_sync_url_prefix' && args.prefix === 'https://[fd00::10]/dav/') {
+          throw 'Blocked address: fd00::10';
+        }
+        return undefined;
+      });
+      await expect(proxy.setUrlPrefix('https://[fd00::10]/dav/')).rejects.toThrow(
+        'Blocked address: fd00::10',
+      );
+      expect(proxy.getUrlPrefixError()).toBe('Blocked address: fd00::10');
+
+      await proxy.setUrlPrefix('https://dav.example.com/');
+      expect(proxy.getUrlPrefixError()).toBeNull();
+    });
+
+    it('clears the error when sync is turned off', async () => {
+      const { proxy, invoke } = makeProxy();
+      invoke.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+        if (cmd === 'set_sync_url_prefix' && args.prefix) throw 'Blocked address: fe80::1';
+        return undefined;
+      });
+      await proxy.setUrlPrefix('https://[fe80::1]/').catch(() => undefined);
+      await proxy.setUrlPrefix(null);
+      expect(proxy.getUrlPrefixError()).toBeNull();
     });
   });
 

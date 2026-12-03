@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, fireEvent, waitFor } from '@testing-library/react-native';
+import { render, fireEvent, waitFor, type RenderResult } from '@testing-library/react-native';
 import RestoreScreen from '../../app/restore';
 import { pressAndSettle } from '../helpers/press';
 
@@ -18,7 +18,7 @@ jest.mock('expo-router', () => ({
 }));
 
 jest.mock('react-native-safe-area-context', () => ({
-  SafeAreaView: ({ children }: any) => children,
+  SafeAreaView: ({ children }: { children?: React.ReactNode }) => children,
 }));
 
 const mockRestoreFromCloud = jest.fn().mockResolvedValue({ success: true, itemCount: 5 });
@@ -148,7 +148,10 @@ describe('RestoreScreen', () => {
   });
 
   describe('password step', () => {
-    const fillProviderAndAdvance = async (getByText: any, getByPlaceholderText: any) => {
+    const fillProviderAndAdvance = async (
+      getByText: RenderResult['getByText'],
+      getByPlaceholderText: RenderResult['getByPlaceholderText'],
+    ) => {
       await fireEvent.changeText(
         getByPlaceholderText('https://dav.example.com/keykeykey/'),
         'https://dav.example.com/',

@@ -13,7 +13,10 @@ import {
   loadAllEncryptedItems,
   deleteEncryptedItem,
   deleteAllEncryptedItems,
+  type StoredItem,
 } from '../../lib/storage';
+import * as SecureStore from 'expo-secure-store';
+import * as native from '../../modules/app-group-path';
 
 // --- Mock the native bridge that returns the team-prefixed access group ---
 // storage.ts resolves this once at module load and bakes the resulting group
@@ -29,16 +32,18 @@ jest.mock('../../modules/app-group-path', () => ({
 }));
 
 // --- Mock expo-secure-store ---
-// Keychain items are bucketed by access group. Without `accessGroup`,
-// writes hit the implicit app-private bucket ('' below); with it set to
-// 'com.keykeykey.shared', writes hit the shared-appex bucket. `saveShared`
-// writes to the shared bucket and cleans up the legacy app-private bucket —
-// a flat key → value mock can't model that and silently wipes values.
+// Keychain items are bucketed by access group: '' for writes without
+// `accessGroup`, the team-prefixed shared group otherwise. `saveShared`
+// writes to the shared bucket and mirrors into the '' bucket, so a flat
+// key → value mock can't model it. (Simplified: on a paid-team build the
+// shared group is the default group, so the real "mirror" is the same item
+// or a legacy bundle-ID-group copy; see storage.ts `saveShared`.)
 const secureStoreData: Record<string, string> = {};
 const bucketKey = (key: string, options?: { accessGroup?: string }) =>
   `${options?.accessGroup ?? ''}::${key}`;
 
 jest.mock('expo-secure-store', () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
   setItemAsync: jest.fn(async (key: string, value: string, options?: { accessGroup?: string }) => {
     secureStoreData[bucketKey(key, options)] = value;
   }),
@@ -52,8 +57,8 @@ jest.mock('expo-secure-store', () => ({
 }));
 
 // --- Mock expo-sqlite ---
-const sqliteRows: Record<string, any>[] = [];
-const mockRunAsync = jest.fn(async (sql: string, params?: any[]) => {
+const sqliteRows: StoredItem[] = [];
+const mockRunAsync = jest.fn(async (sql: string, params?: string[]) => {
   if (sql.includes('INSERT OR REPLACE')) {
     const [id, type, encrypted_data, created_at, updated_at] = params!;
     const existingIdx = sqliteRows.findIndex((r) => r.id === id);
@@ -106,9 +111,7 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('saves biometric DEK with authentication requirement', async () => {
-    const SecureStore = require('expo-secure-store');
-    const native = require('../../modules/app-group-path');
-    native.saveBiometricDEKNative.mockResolvedValueOnce(true);
+    jest.mocked(native.saveBiometricDEKNative).mockResolvedValueOnce(true);
 
     await saveBiometricDEK('dek-base64');
 
@@ -121,9 +124,7 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('does not fall back to SecureStore for iOS biometric DEK when the native writer fails', async () => {
-    const SecureStore = require('expo-secure-store');
-    const native = require('../../modules/app-group-path');
-    native.saveBiometricDEKNative.mockResolvedValueOnce(false);
+    jest.mocked(native.saveBiometricDEKNative).mockResolvedValueOnce(false);
 
     await expect(saveBiometricDEK('dek-base64')).rejects.toThrow(
       'Failed to save biometric unlock key',
@@ -148,11 +149,13 @@ describe('storage — SecureStore helpers', () => {
   });
 
   it('persists biometric-enabled flag without requiring authentication', async () => {
-    const SecureStore = require('expo-secure-store');
     expect(await isBiometricEnabled()).toBe(false);
 
     await setBiometricEnabledFlag(true);
-    expect(SecureStore.setItemAsync).toHaveBeenCalledWith('biometric_enabled', 'true');
+    // Device-only, like the biometric DEK it mirrors (audit L3).
+    expect(SecureStore.setItemAsync).toHaveBeenCalledWith('biometric_enabled', 'true', {
+      keychainAccessible: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
+    });
     // The flag itself is non-sensitive and must NOT be biometric-gated,
     // otherwise the app would prompt for biometrics just to check existence.
     expect(SecureStore.setItemAsync).not.toHaveBeenCalledWith(
