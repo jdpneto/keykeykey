@@ -23,6 +23,35 @@ overrides:
   'uuid@<11.1.1': '11.1.1'
   'esbuild@<0.28.1': '^0.28.1'
   'fast-uri@<3.1.9': '3.1.9'
+  # Security floors (2026-12-03). Each parent's own range already allows the
+  # fixed version except where noted; the override keeps an older one from
+  # being re-resolved.
+  # - cross-spawn: GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f
+  #   (Windows cmd.exe injection). 7.1.2 also fixes 7.1.0's batch-file %~dp0
+  #   regression (gradlew). Via @expo/spawn-async, @react-native/debugger-shell,
+  #   eslint, execa, foreground-child.
+  'cross-spawn@>=7.0.0 <7.1.2': '^7.1.2'
+  # - node-forge: GHSA-2g46-22mc-6gwp and 21 other advisories fixed by 1.4.4.
+  #   Via @expo/cli, @expo/code-signing-certificates, web-ext's adbkit.
+  'node-forge@<1.4.4': '^1.4.4'
+  # - ws: GHSA-37g9-w4hg-h9qr (pong-flood memory exhaustion), per major.
+  'ws@>=7.0.0 <7.5.14': '^7.5.14'
+  'ws@>=8.0.0 <8.23.0': '^8.23.0'
+  # - terser: GHSA-6jpm-p5cq-9q44 (input sourcesContent leaks into output map).
+  'terser@>=5.0.0 <5.51.3': '^5.51.3'
+  # - glob: GHSA-3g3m-2fjr-6pw4 (abort ignored) has no fix below 13.0.7 and
+  #   GHSA-qxr8-q827-836c (unbounded ignore-pattern brace expansion) none
+  #   below 14.0.6, so the 10.x (@bacons/apple-targets, test-exclude) and
+  #   13.x (jest 30, @expo/*) consumers move to 14. They only call
+  #   glob/globSync/sync/globStream, which 14 keeps (15 drops globStream).
+  'glob@>=9.0.0 <14.0.6': '^14.0.6'
+  # - minimatch: GHSA-g3hv-75wg-m249 (globparts amplification) and
+  #   GHSA-c859-jr93-m5j4 (escape() bypass) have no fix below 11.0.8. The 9.x
+  #   and 10.x consumers (eslint 10, @eslint/config-array, typescript-estree,
+  #   @expo/fingerprint, test-exclude) only use minimatch()/new Minimatch()
+  #   .match/.negate/.pattern, which 11 keeps (it drops makeRe()/regexp/AST).
+  #   minimatch 3.x (eslint 9 / jest 29 tooling) is outside both ranges.
+  'minimatch@>=7.0.0 <11.0.8': '^11.0.8'
   # @bacons/apple-targets 5 declares @expo/prebuild-config ~55 (only for the
   # AssetContents icon helpers); keep it on the SDK 58 config stack so prebuild
   # runs one @expo/config version and the TS-5-only @expo/require-utils@55
@@ -45,6 +74,17 @@ blockExoticSubdeps: true
 # - refuse an update whose publish-trust evidence (provenance / trusted
 #   publishing) is weaker than an earlier version of the same package
 trustPolicy: no-downgrade
+
+# Exact versions admitted before they reach the 7-day age, each a security fix
+# osv-scanner flags on the version it replaces. Remove an entry once it has
+# aged in (published date + 7 days).
+# - cross-spawn@7.1.2 (2026-11-29T03:57Z): GHSA-ghv9-86vm-4v8m (critical),
+#   GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f. Every fixed 7.x is < 7 days old
+#   (7.1.0/7.1.1 2026-11-28); 7.1.2 is the one without 7.1.0's batch-file
+#   regression. Same maintainer (satazor) as 7.0.6, now via trusted
+#   publishing. Safe to delete after 2026-12-06T04:00Z.
+minimumReleaseAgeExclude:
+  - 'cross-spawn@7.1.2'
 
 # Provenance gaps, not takeovers (verified 2026-10-03):
 # - chokidar@4.0.3: 4.0.0/4.0.1 had SLSA provenance; 4.0.2/4.0.3 (Dec 2024)

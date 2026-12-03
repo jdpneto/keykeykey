@@ -60,7 +60,8 @@
           "android": {
             "compileSdkVersion": 37,
             "targetSdkVersion": 37,
-            "enableMinifyInReleaseBuilds": false
+            "enableMinifyInReleaseBuilds": false,
+            "kotlinVersion": "2.4.20"
           }
         }
       ],
