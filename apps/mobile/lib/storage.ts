@@ -361,24 +361,37 @@ export async function savePinAttempts(remaining: number): Promise<void> {
   await saveShared(PIN_ATTEMPTS_KEY, String(remaining), DEVICE_ONLY_OPTIONS);
 }
 
-// Once `pin_data` is known to live in the shared group, the shared counter is
-// the only one that counts: the AutoFill extension decrements it there, so a
-// legacy copy can only hold a stale, higher count. If the shared read fails,
-// report a single remaining attempt instead of guessing: the caller has
-// already rejected the PIN, and a failed guess must still use up an attempt.
-// With one left, it reaches the lockout and deletes the PIN, failing closed.
+// Once `pin_data` is known to live in the shared group, the shared counter
+// wins: the AutoFill extension decrements it there, so a legacy copy next to
+// it can only hold a stale, higher count. A missing shared counter is decided
+// by the shared `pin_data`: if that is gone too, the extension locked the PIN
+// out (`loadPinData` purges both). If the PIN is still there, the counter was
+// simply never copied forward from a pre-shared-group build, so the legacy
+// count is carried over rather than reset to a full set of attempts. If the
+// keychain cannot be read, report a single remaining attempt: the caller has
+// already rejected the PIN, a failed guess must still use up an attempt, and
+// with one left it reaches the lockout and deletes the PIN (fail closed).
 export async function loadPinAttempts(): Promise<number | null> {
   if (Platform.OS === 'ios' && SHARED_KEYCHAIN_OPTIONS && (await isPinDataSharedMarked())) {
+    const sharedOptions = { ...DEVICE_ONLY_OPTIONS, ...SHARED_KEYCHAIN_OPTIONS };
+    let val: string | null;
     try {
-      const val = await SecureStore.getItemAsync(PIN_ATTEMPTS_KEY, {
-        ...DEVICE_ONLY_OPTIONS,
-        ...SHARED_KEYCHAIN_OPTIONS,
-      });
-      return val !== null ? parseInt(val, 10) : null;
+      val = await SecureStore.getItemAsync(PIN_ATTEMPTS_KEY, sharedOptions);
+      if (val === null && (await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions)) !== null) {
+        val = await SecureStore.getItemAsync(PIN_ATTEMPTS_KEY, DEVICE_ONLY_OPTIONS);
+        if (val !== null) {
+          try {
+            await SecureStore.setItemAsync(PIN_ATTEMPTS_KEY, val, sharedOptions);
+          } catch (err) {
+            console.warn('[storage] migration copy of pin_attempts failed:', err);
+          }
+        }
+      }
     } catch (err) {
-      console.warn('[storage] shared keychain read failed for pin_attempts:', err);
+      console.warn('[storage] keychain read failed for pin_attempts:', err);
       return 1;
     }
+    return val !== null ? parseInt(val, 10) : null;
   }
   const val = await migrateAndLoad(PIN_ATTEMPTS_KEY, DEVICE_ONLY_OPTIONS);
   return val !== null ? parseInt(val, 10) : null;
@@ -404,10 +417,16 @@ async function resaveSharedDeviceOnly(key: string): Promise<void> {
   const sharedOptions = { ...DEVICE_ONLY_OPTIONS, ...SHARED_KEYCHAIN_OPTIONS };
   let value = await SecureStore.getItemAsync(key, sharedOptions);
   if (value === null) {
-    // Same lockout rule as `loadPinData`: once `pin_data` has been seen in the
-    // shared group, a missing shared copy means the AutoFill extension deleted
-    // it. Purge the leftover legacy copies instead of copying one forward.
-    if (SHARED_KEYCHAIN_OPTIONS && (await isPinDataSharedMarked())) {
+    // Same lockout rule as `loadPinData` / `loadPinAttempts`: once `pin_data`
+    // has been seen in the shared group and is now missing there, the AutoFill
+    // extension deleted it. Purge the leftover legacy copies instead of
+    // copying one forward. While the shared PIN still exists, a legacy-only
+    // `pin_attempts` is a pre-shared-group counter and is carried over below.
+    if (
+      SHARED_KEYCHAIN_OPTIONS &&
+      (await isPinDataSharedMarked()) &&
+      (await SecureStore.getItemAsync(PIN_DATA_KEY, sharedOptions)) === null
+    ) {
       await deleteShared(key);
       return;
     }

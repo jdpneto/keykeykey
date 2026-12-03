@@ -116,10 +116,24 @@ describe('storage — PIN lockout survives legacy keychain copies', () => {
     mockKeychain[sharedKey('pin_attempts')] = '2';
     mockKeychain[legacyKey('pin_attempts')] = '5';
     expect(await loadPinAttempts()).toBe(2);
+  });
 
-    delete mockKeychain[sharedKey('pin_attempts')];
-    expect(await loadPinAttempts()).toBeNull();
-    expect(mockKeychain[sharedKey('pin_attempts')]).toBeUndefined();
+  it('carries a legacy-only counter forward instead of resetting it while the PIN exists', async () => {
+    await savePinData('pin');
+    expect(await loadPinData()).toBe('pin');
+    // A pre-shared-group build left 2 attempts in the app's own group only.
+    mockKeychain[legacyKey('pin_attempts')] = '2';
+    expect(await loadPinAttempts()).toBe(2);
+    expect(mockKeychain[sharedKey('pin_attempts')]).toBe('2');
+  });
+
+  it('keeps the migration from resetting a legacy-only counter while the PIN exists', async () => {
+    await savePinData('pin');
+    expect(await loadPinData()).toBe('pin');
+    mockKeychain[legacyKey('pin_attempts')] = '2';
+    await migrateKeychainAccessibility();
+    expect(mockKeychain[sharedKey('pin_attempts')]).toBe('2');
+    expect(await loadPinAttempts()).toBe(2);
   });
 
   it('fails closed with one attempt left when the shared counter cannot be read', async () => {
