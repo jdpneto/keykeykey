@@ -27,10 +27,10 @@
     "@expo/plist": "^0.10.1",
     "@typescript/native": "npm:typescript@~7.0.2",
     "png-to-ico": "^3.0.2",
-    "prettier": "^3.9.10",
+    "prettier": "^3.10.1",
     "sharp": "^0.35.5",
-    "turbo": "^2.11.9",
+    "turbo": "^2.11.13",
     "typescript": "npm:@typescript/typescript6@~6.0.2",
-    "typescript-eslint": "^8.72.0"
+    "typescript-eslint": "^8.74.0"
   }
 }
