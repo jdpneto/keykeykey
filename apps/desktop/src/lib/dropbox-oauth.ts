@@ -4,7 +4,6 @@ import {
   generateCodeVerifier,
   generateState,
   buildDropboxAuthUrl,
-  revokeDropboxToken,
   DROPBOX_ENDPOINTS,
 } from '@keykeykey/core/sync';
 
@@ -56,5 +55,3 @@ export async function startDropboxOAuth(): Promise<{ refreshToken: string }> {
 
   return { refreshToken: json.refresh_token };
 }
-
-export { revokeDropboxToken };

@@ -13,6 +13,23 @@ mod storage;
 use storage::AppState;
 use tauri::Manager;
 
+/// `withGlobalTauri` is off (tauri.conf.json): the frontend imports
+/// `@tauri-apps/api` and never reads `window.__TAURI__`, so release builds do
+/// not expose the whole API bundle as a global (audit L8). The dev-only MCP
+/// bridge does read `window.__TAURI__.core.invoke` / `.event.emit` to return
+/// `execute_js` results, so debug builds get this minimal shim instead.
+#[cfg(debug_assertions)]
+const DEV_GLOBAL_TAURI_SHIM: &str = r#"
+if (!window.__TAURI__) {
+  const invoke = (cmd, args = {}, options) =>
+    window.__TAURI_INTERNALS__.invoke(cmd, args, options);
+  window.__TAURI__ = {
+    core: { invoke },
+    event: { emit: (event, payload) => invoke('plugin:event|emit', { event, payload }) },
+  };
+}
+"#;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -23,9 +40,15 @@ pub fn run() {
     // Dev-only automation bridge. Its default config binds 0.0.0.0, which would
     // expose execute-js on the LAN; restrict it to loopback.
     #[cfg(debug_assertions)]
-    let builder = builder.plugin(tauri_plugin_mcp_bridge::init_with_config(
-        tauri_plugin_mcp_bridge::Config::localhost_only(),
-    ));
+    let builder = builder
+        .plugin(tauri_plugin_mcp_bridge::init_with_config(
+            tauri_plugin_mcp_bridge::Config::localhost_only(),
+        ))
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("dev-global-tauri")
+                .js_init_script(DEV_GLOBAL_TAURI_SHIM)
+                .build(),
+        );
 
     builder
         .setup(|app| {
@@ -74,6 +97,7 @@ pub fn run() {
             oauth_server::start_oauth,
             oauth_server::await_oauth_code,
             oauth_server::oauth_token_exchange,
+            oauth_server::revoke_oauth_token,
             // Biometric
             biometric_cmds::biometric_is_available,
             biometric_cmds::biometric_save_dek,

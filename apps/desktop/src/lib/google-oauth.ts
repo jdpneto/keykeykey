@@ -5,7 +5,6 @@ import {
   generateState,
   buildAuthUrl,
   exchangeAuthCode,
-  revokeToken,
 } from '@keykeykey/core/sync';
 
 export const GOOGLE_DRIVE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '';
@@ -43,5 +42,3 @@ export async function startGoogleOAuth(): Promise<{ refreshToken: string }> {
 
   return { refreshToken: tokens.refreshToken };
 }
-
-export { revokeToken };

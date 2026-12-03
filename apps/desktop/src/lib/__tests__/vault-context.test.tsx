@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import React from 'react';
 import type { VaultItem, VaultHeader } from '@keykeykey/core';
@@ -7,6 +7,11 @@ import type { VaultItem, VaultHeader } from '@keykeykey/core';
 vi.mock('../sync', () => ({
   createDesktopPlatformStorage: vi.fn(() => ({})),
   clearSyncConfigData: vi.fn(),
+}));
+
+// Mock fetch-proxy before importing vault-context
+vi.mock('../fetch-proxy', () => ({
+  getSyncUrlPrefixError: vi.fn(() => null),
 }));
 
 // Mock tauri-storage before importing vault-context
@@ -35,6 +40,7 @@ const mockStoreState = {
   search: vi.fn((): VaultItem[] => []),
   getDEK: vi.fn(() => new Uint8Array(32)),
   resetVault: vi.fn(),
+  unlockWithDEK: vi.fn(),
 };
 
 vi.mock('@keykeykey/core', () => ({
@@ -103,6 +109,7 @@ vi.mock('@keykeykey/core/sync', () => ({
 import { VaultProvider, useVault } from '../vault-context';
 import * as storage from '../tauri-storage';
 import { invoke } from '@tauri-apps/api/core';
+import { getSyncUrlPrefixError } from '../fetch-proxy';
 
 const mockStorage = vi.mocked(storage);
 const mockInvoke = vi.mocked(invoke);
@@ -270,6 +277,97 @@ describe('VaultProvider', () => {
 
       expect(result.current.status).toBe('unlocked');
       expect(mockStoreState.unlock).toHaveBeenCalled();
+    });
+  });
+
+  describe('PIN unlock (existing users)', () => {
+    // A PIN set before new PINs needed 6 digits, wrapped exactly like
+    // setupPin does (Argon2id pin preset + XChaCha20-Poly1305).
+    async function legacyPinBlob(pin: string, dek: Uint8Array): Promise<string> {
+      const { deriveKEK, encrypt, ARGON2_PRESETS, SALT_SIZE } =
+        await import('@keykeykey/core/crypto');
+      const { toBase64 } = await import('@keykeykey/core/utils');
+      const salt = crypto.getRandomValues(new Uint8Array(SALT_SIZE));
+      const kek = await deriveKEK(pin, salt, ARGON2_PRESETS.pin);
+      return JSON.stringify({ wrappedDEK: toBase64(encrypt(dek, kek)), salt: toBase64(salt) });
+    }
+
+    function mockKeyring(keyring: Record<string, string>) {
+      mockStorage.loadAllEncryptedItems.mockResolvedValue([]);
+      mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+        const key = (args as { key?: string } | undefined)?.key ?? '';
+        if (cmd === 'load_from_keyring') return keyring[key] ?? null;
+        if (cmd === 'save_to_keyring') {
+          keyring[key] = (args as { value: string }).value;
+        }
+        return null;
+      });
+    }
+
+    it('a stored 4-digit PIN still unlocks', { timeout: 30_000 }, async () => {
+      const dek = new Uint8Array(32).fill(9);
+      mockKeyring({ keykeykey_pin_data: await legacyPinBlob('4829', dek) });
+
+      const { result } = renderHook(() => useVault(), { wrapper });
+      let outcome: { success: boolean; attemptsRemaining: number | null } | undefined;
+      await act(async () => {
+        outcome = await result.current.unlockWithPin('4829');
+      });
+
+      expect(outcome).toEqual({ success: true, attemptsRemaining: 5 });
+      expect(mockStoreState.unlockWithDEK).toHaveBeenCalledWith(dek, []);
+      expect(result.current.status).toBe('unlocked');
+    });
+
+    it(
+      'a wrong guess at a stored 4-digit PIN uses up an attempt',
+      { timeout: 30_000 },
+      async () => {
+        const keyring = {
+          keykeykey_pin_data: await legacyPinBlob('4829', new Uint8Array(32).fill(9)),
+        };
+        mockKeyring(keyring);
+
+        const { result } = renderHook(() => useVault(), { wrapper });
+        let outcome: { success: boolean; attemptsRemaining: number | null } | undefined;
+        await act(async () => {
+          outcome = await result.current.unlockWithPin('4830');
+        });
+
+        expect(outcome).toEqual({ success: false, attemptsRemaining: 4 });
+        expect(mockStoreState.unlockWithDEK).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('triggerSync without a sync engine', () => {
+    afterEach(() => {
+      mockLifecycleInstance.engine = null;
+    });
+
+    async function unlockAndSync(prefixError: string | null) {
+      mockStorage.loadAllEncryptedItems.mockResolvedValue([]);
+      vi.mocked(getSyncUrlPrefixError).mockReturnValue(prefixError);
+      const { result } = renderHook(() => useVault(), { wrapper });
+      await act(async () => {
+        await result.current.unlock('mypassword');
+      });
+      let outcome: Awaited<ReturnType<typeof result.current.triggerSync>> | undefined;
+      await act(async () => {
+        outcome = await result.current.triggerSync();
+      });
+      return outcome!;
+    }
+
+    it('reports why the WebDAV URL was refused instead of "No sync engine"', async () => {
+      // e.g. an existing config pointing at an IPv6 ULA literal, now blocked by Rust.
+      const outcome = await unlockAndSync('Blocked address: fd00::10');
+      expect(outcome.error).toBe('Blocked address: fd00::10');
+    });
+
+    it('keeps the lifecycle error when the URL prefix was accepted', async () => {
+      const outcome = await unlockAndSync(null);
+      expect(outcome.error).toBe('No sync engine');
     });
   });
 

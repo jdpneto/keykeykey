@@ -14,13 +14,12 @@ import {
 } from '@keykeykey/ui/sync-settings';
 import {
   startGoogleOAuth,
-  revokeToken,
   GOOGLE_DRIVE_CLIENT_ID,
   GOOGLE_DRIVE_CLIENT_SECRET,
 } from '../lib/google-oauth.js';
-import { startDropboxOAuth, DROPBOX_CLIENT_ID, revokeDropboxToken } from '../lib/dropbox-oauth';
+import { startDropboxOAuth, DROPBOX_CLIENT_ID } from '../lib/dropbox-oauth';
+import { revokeOAuthToken } from '../lib/oauth-revoke';
 import { startOneDriveOAuth, ONEDRIVE_CLIENT_ID } from '../lib/onedrive-oauth';
-import { wasSchemeDowngradeDetected, clearSchemeDowngradeFlag } from '../lib/fetch-proxy';
 
 function buildSyncStatus(
   syncConfig: { provider: SyncProvider } | null,
@@ -66,19 +65,15 @@ export function SyncSettingsScreen() {
       },
 
       disconnect: async (provider: SyncProvider) => {
-        if (provider === 'google-drive' && vault.syncConfig?.googleDrive?.refreshToken) {
-          try {
-            await revokeToken(vault.syncConfig.googleDrive.refreshToken);
-          } catch {
-            // Best-effort
-          }
+        // Best-effort (never throws); routed through Rust because the CSP
+        // blocks direct fetch to the providers.
+        const googleDrive = vault.syncConfig?.googleDrive;
+        if (provider === 'google-drive' && googleDrive?.refreshToken) {
+          await revokeOAuthToken('google-drive', googleDrive.refreshToken, googleDrive.clientId);
         }
-        if (provider === 'dropbox' && vault.syncConfig?.dropbox?.refreshToken) {
-          try {
-            await revokeDropboxToken(vault.syncConfig.dropbox.refreshToken);
-          } catch {
-            // Best-effort
-          }
+        const dropbox = vault.syncConfig?.dropbox;
+        if (provider === 'dropbox' && dropbox?.refreshToken) {
+          await revokeOAuthToken('dropbox', dropbox.refreshToken, dropbox.clientId);
         }
         await vault.saveSyncConfig({ provider: 'none' });
       },
@@ -129,8 +124,6 @@ export function SyncSettingsScreen() {
       },
 
       clearMismatch: () => vault.clearVaultMismatch(),
-
-      onDisconnected: () => clearSchemeDowngradeFlag(),
     };
     // vault context identity is stable across renders
   }, [vault]);
@@ -240,50 +233,18 @@ export function SyncSettingsScreen() {
         </div>
       )}
 
-      {/* Connected state: status card, HTTPS downgrade warning, sync/disconnect */}
+      {/* Connected state: status card, sync/disconnect */}
       {state.isConnected && (
-        <>
-          {/* HTTPS to HTTP downgrade warning -- desktop-only, WebDAV only */}
-          {state.syncStatus?.provider === 'webdav' && wasSchemeDowngradeDetected() && (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                gap: 8,
-                padding: '10px 12px',
-                background: theme.colors.warningLight ?? '#fff8e1',
-                border: `1px solid ${theme.colors.warning ?? '#f9a825'}`,
-                borderRadius: theme.radii.sm,
-                marginBottom: 12,
-              }}
-            >
-              <TriangleAlert
-                size={15}
-                style={{ color: theme.colors.warning ?? '#f9a825', flexShrink: 0, marginTop: 1 }}
-              />
-              <span
-                style={{
-                  fontSize: theme.typography.sizes.xs,
-                  color: theme.colors.textSecondary,
-                }}
-              >
-                Your WebDAV server redirects HTTPS to HTTP. Check your reverse proxy configuration
-                to ensure HTTPS is used end-to-end.
-              </span>
-            </div>
-          )}
-
-          <SyncStatusCard
-            lastSynced={state.syncStatus?.lastSynced ?? null}
-            syncing={state.syncing}
-            error={state.error}
-            showDisconnectConfirm={state.showDisconnectConfirm}
-            setShowDisconnectConfirm={state.setShowDisconnectConfirm}
-            onSyncNow={state.handleSyncNow}
-            onDisconnect={state.handleDisconnect}
-            theme={theme}
-          />
-        </>
+        <SyncStatusCard
+          lastSynced={state.syncStatus?.lastSynced ?? null}
+          syncing={state.syncing}
+          error={state.error}
+          showDisconnectConfirm={state.showDisconnectConfirm}
+          setShowDisconnectConfirm={state.setShowDisconnectConfirm}
+          onSyncNow={state.handleSyncNow}
+          onDisconnect={state.handleDisconnect}
+          theme={theme}
+        />
       )}
 
       {/* Connecting overlay */}

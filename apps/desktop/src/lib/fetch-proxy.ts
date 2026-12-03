@@ -8,12 +8,20 @@
  * prefix are routed through a Rust HTTP command (`http_proxy`); everything
  * else uses the original fetch untouched.
  *
- * This module owns *all* fetch-proxy state — the patched fetch handle, the
- * allowed URL prefix, and the HTTPS→HTTP downgrade flag — inside a closure
- * created by `createFetchProxy()`. A module-level singleton (`defaultProxy`)
+ * This module owns *all* fetch-proxy state — the patched fetch handle and the
+ * allowed URL prefix — inside a closure created by `createFetchProxy()`. A module-level singleton (`defaultProxy`)
  * provides the production singletons that production callers import; tests
  * construct fresh instances with injected `invoke`/`baseFetch` to avoid
  * mutating real `globalThis.fetch`.
+ *
+ * Security policy (https-only, TLS 1.3-only, SSRF blocks, same-origin
+ * redirects) is enforced in Rust (`http_proxy.rs`, `http_client.rs`). HTTPS→HTTP
+ * redirects are refused there with an error, so there is no downgrade to
+ * report here. Tauri rejects `invoke` with the bare Rust error *string*; it is
+ * rethrown as an `Error` with the same message (a `TypeError` for fetch, as a
+ * real network failure would be), because the sync UI only shows
+ * `err.message` and falls back to a generic text for non-`Error` values —
+ * which would hide e.g. "The WebDAV server must support TLS 1.3 …".
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -39,13 +47,19 @@ export interface FetchProxy {
   /**
    * Set the URL prefix the proxy is allowed to reach (also informs the Rust
    * SSRF gate). `null` disables proxying — every fetch falls through to the
-   * original.
+   * original. If Rust rejects the prefix (not https, credentials in the URL,
+   * blocked address) this rejects; the prefix stays set here so matching
+   * requests keep going to Rust, which then refuses them (fail closed) rather
+   * than leaking out through the webview's own `fetch`.
    */
   setUrlPrefix(prefix: string | null): Promise<void>;
-  /** Whether the proxy observed an HTTPS→HTTP downgrade since the flag was last cleared. */
-  wasSchemeDowngradeDetected(): boolean;
-  /** Reset the downgrade flag (e.g. when the user dismisses the warning). */
-  clearSchemeDowngradeFlag(): void;
+  /**
+   * Why Rust refused the last prefix passed to `setUrlPrefix` (e.g.
+   * "Blocked address: fd00::10"), or `null` if it was accepted. Core's
+   * `SyncLifecycle.initAfterUnlock` only logs a refused prefix, so the UI
+   * reads it from here to explain a missing sync engine.
+   */
+  getUrlPrefixError(): string | null;
   /**
    * The proxied fetch function itself. Production callers don't touch this —
    * `install()` puts it on `globalThis.fetch`. Tests use it to exercise the
@@ -86,7 +100,11 @@ const STATUS_TEXT: Record<number, string> = {
 /** HTTP statuses that the `Response` constructor refuses to pair with a body. */
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
-const SCHEME_DOWNGRADE_HEADER = 'x-keykeykey-scheme-downgrade';
+/** Rethrow a Tauri `invoke` rejection (usually a plain string) as an Error. */
+function rethrowAsError(err: unknown, ErrorType: new (message: string) => Error = Error): never {
+  if (err instanceof Error) throw err;
+  throw new ErrorType(typeof err === 'string' ? err : String(err));
+}
 
 // ---------------------------------------------------------------------------
 // Body marshalling — the Rust side speaks base64 bytes or plain text
@@ -149,7 +167,7 @@ export function createFetchProxy(deps: FetchProxyDeps = {}): FetchProxy {
   const invokeImpl: TauriInvoke = deps.invoke ?? (invoke as TauriInvoke);
   let baseFetch: typeof globalThis.fetch = deps.baseFetch ?? globalThis.fetch.bind(globalThis);
   let allowedUrlPrefix: string | null = null;
-  let schemeDowngradeDetected = false;
+  let urlPrefixError: string | null = null;
 
   const proxiedFetch: typeof globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -170,7 +188,7 @@ export function createFetchProxy(deps: FetchProxyDeps = {}): FetchProxy {
         body_b64: bodyB64 ?? null,
         body_text: bodyText ?? null,
       },
-    });
+    }).catch((err: unknown) => rethrowAsError(err, TypeError));
 
     const body = NULL_BODY_STATUSES.has(result.status)
       ? null
@@ -178,21 +196,9 @@ export function createFetchProxy(deps: FetchProxyDeps = {}): FetchProxy {
         ? fromBase64(result.body_b64)
         : new Uint8Array(0);
 
-    if (result.headers?.[SCHEME_DOWNGRADE_HEADER] === 'true' && !schemeDowngradeDetected) {
-      console.warn(
-        '[Sync] Your WebDAV server redirected from HTTPS to HTTP. ' +
-          'This may indicate a misconfigured reverse proxy. ' +
-          'Check your server configuration to ensure HTTPS is used end-to-end.',
-      );
-      schemeDowngradeDetected = true;
-    }
-
     const respHeaders = new Headers();
     if (result.headers) {
-      for (const [k, v] of Object.entries(result.headers)) {
-        if (k === SCHEME_DOWNGRADE_HEADER) continue;
-        respHeaders.set(k, v);
-      }
+      for (const [k, v] of Object.entries(result.headers)) respHeaders.set(k, v);
     }
 
     return new Response(body, {
@@ -213,11 +219,16 @@ export function createFetchProxy(deps: FetchProxyDeps = {}): FetchProxy {
     },
     async setUrlPrefix(prefix: string | null): Promise<void> {
       allowedUrlPrefix = prefix;
-      await invokeImpl('set_sync_url_prefix', { prefix });
+      try {
+        await invokeImpl('set_sync_url_prefix', { prefix });
+        urlPrefixError = null;
+      } catch (err: unknown) {
+        urlPrefixError = err instanceof Error ? err.message : String(err);
+        rethrowAsError(err);
+      }
     },
-    wasSchemeDowngradeDetected: () => schemeDowngradeDetected,
-    clearSchemeDowngradeFlag: () => {
-      schemeDowngradeDetected = false;
+    getUrlPrefixError(): string | null {
+      return urlPrefixError;
     },
     proxiedFetch,
   };
@@ -236,8 +247,5 @@ export const installFetchProxy = (): void => defaultProxy.install();
 export const setSyncUrlPrefix = (prefix: string | null): Promise<void> =>
   defaultProxy.setUrlPrefix(prefix);
 
-/** True if the proxy has observed an HTTPS→HTTP downgrade since the flag was last cleared. */
-export const wasSchemeDowngradeDetected = (): boolean => defaultProxy.wasSchemeDowngradeDetected();
-
-/** Reset the downgrade flag. */
-export const clearSchemeDowngradeFlag = (): void => defaultProxy.clearSchemeDowngradeFlag();
+/** Why Rust refused the current sync URL prefix, or null. */
+export const getSyncUrlPrefixError = (): string | null => defaultProxy.getUrlPrefixError();
