@@ -6,7 +6,13 @@ import browser from 'webextension-polyfill';
 import { deserializeVaultHeader } from '@keykeykey/core';
 import { fromBase64 } from '@keykeykey/core/utils';
 import type { SyncConfig } from '@keykeykey/core/sync';
-import { loadVaultHeader, loadEncryptedItems, clearSyncConfig } from '../storage.js';
+import {
+  loadVaultHeader,
+  loadEncryptedItems,
+  clearSyncConfig,
+  clearPinData,
+  withPinLock,
+} from '../storage.js';
 import type { HandlerContext } from '../context.js';
 import { rejectIfExternal } from './sender-guard.js';
 
@@ -120,6 +126,9 @@ export async function restoreFromCloud(
       });
       return result;
     }
+
+    // A restored vault has its own DEK; drop any session PIN left behind.
+    await withPinLock(clearPinData);
 
     // Post-restore: load header into store, unlock, and start auto-lock
     // (mirrors the UNLOCK handler flow)
@@ -250,6 +259,9 @@ export async function replaceLocal(
   try {
     const result = await lc.replaceLocal();
     if (result.success) {
+      // The cloud vault has its own DEK; a session PIN wraps the old one.
+      // pin_enabled stays set, so the user is asked to re-enter the PIN.
+      await withPinLock(clearPinData);
       ctx.setSyncError(null);
       ctx.setLastSynced(new Date().toISOString());
       await ctx.setSyncOpState({ status: 'idle' });

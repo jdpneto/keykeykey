@@ -157,6 +157,93 @@ describe('UnlockScreen', () => {
     });
   });
 
+  it('submits on the last digit of an 8-digit PIN', async () => {
+    mockSendMessage.mockResolvedValue({ success: true });
+    render(<UnlockScreen hasPIN pinLength={8} onUnlock={vi.fn()} />);
+    fireEvent.click(screen.getByText('Use PIN instead'));
+    await waitFor(() => screen.getByRole('button', { name: '1' }));
+    for (const digit of ['4', '8', '2', '9', '1', '7']) {
+      fireEvent.click(screen.getByRole('button', { name: digit }));
+    }
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    for (const digit of ['3', '5']) {
+      fireEvent.click(screen.getByRole('button', { name: digit }));
+    }
+    await waitFor(() => {
+      expect(mockSendMessage).toHaveBeenCalledWith({ type: 'UNLOCK_PIN', pin: '48291735' });
+    });
+  });
+
+  async function enterPin(pin: string) {
+    for (const digit of pin) {
+      fireEvent.click(screen.getByRole('button', { name: digit }));
+    }
+  }
+
+  it('a wrong PIN clears the pad so the correct PIN can be entered next', async () => {
+    const onUnlock = vi.fn();
+    mockSendMessage
+      .mockResolvedValueOnce({ error: 'Wrong PIN. 4 attempts remaining.' })
+      .mockResolvedValueOnce({ success: true });
+    render(<UnlockScreen hasPIN pinLength={6} onUnlock={onUnlock} />);
+    fireEvent.click(screen.getByText('Use PIN instead'));
+    await waitFor(() => screen.getByRole('button', { name: '1' }));
+
+    await enterPin('000000');
+    await waitFor(() => expect(screen.getByText(/Wrong PIN/)).toBeInTheDocument());
+    await enterPin('482917');
+
+    await waitFor(() => expect(onUnlock).toHaveBeenCalled());
+    expect(mockSendMessage).toHaveBeenCalledTimes(2);
+    expect(mockSendMessage).toHaveBeenLastCalledWith({ type: 'UNLOCK_PIN', pin: '482917' });
+  });
+
+  it('ignores digits while a PIN is being verified', async () => {
+    let resolveUnlock!: (value: unknown) => void;
+    mockSendMessage.mockReturnValueOnce(new Promise((resolve) => (resolveUnlock = resolve)));
+    render(<UnlockScreen hasPIN pinLength={6} onUnlock={vi.fn()} />);
+    fireEvent.click(screen.getByText('Use PIN instead'));
+    await waitFor(() => screen.getByRole('button', { name: '1' }));
+
+    await enterPin('000000');
+    await waitFor(() => expect(screen.getByText(/Verifying/)).toBeInTheDocument());
+    // Taps during the Argon2id run must not start another UNLOCK_PIN.
+    await enterPin('1111111');
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: '1' })).toBeDisabled();
+
+    resolveUnlock({ error: 'Wrong PIN. 4 attempts remaining.' });
+    await waitFor(() => expect(screen.getByRole('button', { name: '1' })).not.toBeDisabled());
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('never submits more digits than the PIN has', async () => {
+    mockSendMessage.mockResolvedValue({ error: 'Wrong PIN. 4 attempts remaining.' });
+    render(<UnlockScreen hasPIN pinLength={6} onUnlock={vi.fn()} />);
+    fireEvent.click(screen.getByText('Use PIN instead'));
+    await waitFor(() => screen.getByRole('button', { name: '1' }));
+
+    await enterPin('000000');
+    await waitFor(() => expect(screen.getByText(/Wrong PIN/)).toBeInTheDocument());
+    await enterPin('9');
+
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    for (const call of mockSendMessage.mock.calls) {
+      expect((call[0] as { pin: string }).pin).toHaveLength(6);
+    }
+  });
+
+  it('explains that the PIN must be re-entered after a browser restart', () => {
+    render(<UnlockScreen hasPIN={false} pinNeedsReentry onUnlock={vi.fn()} />);
+    expect(screen.queryByText('Use PIN instead')).not.toBeInTheDocument();
+    expect(screen.getByText(/re-enter your PIN/i)).toBeInTheDocument();
+  });
+
+  it('shows no PIN hint when PIN unlock is off', () => {
+    renderUnlock(false);
+    expect(screen.queryByText(/re-enter your PIN/i)).not.toBeInTheDocument();
+  });
+
   it('shows toggle back to password when in PIN mode', async () => {
     renderUnlock(true);
 

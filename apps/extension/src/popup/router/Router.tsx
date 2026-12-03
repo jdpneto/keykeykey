@@ -2,6 +2,7 @@ import React from 'react';
 import { SetupScreen } from '../screens/SetupScreen.js';
 import { RecoveryKeyScreen } from '../screens/RecoveryKeyScreen.js';
 import { UnlockScreen } from '../screens/UnlockScreen.js';
+import { PinReentryScreen } from '../screens/PinReentryScreen.js';
 import { VaultListScreen } from '../screens/VaultListScreen.js';
 import { CredentialDetailScreen } from '../screens/CredentialDetailScreen.js';
 import { AddItemScreen } from '../screens/AddItemScreen.js';
@@ -38,6 +39,9 @@ function LoadingScreen() {
 export function Router({
   status,
   hasPIN,
+  pinLength,
+  pinNeedsReentry,
+  promptPinReentry,
   operationCheckDone,
   activeOperation,
   restoreError,
@@ -59,6 +63,9 @@ export function Router({
 }: {
   status: string;
   hasPIN: boolean;
+  pinLength: number | null;
+  pinNeedsReentry: boolean;
+  promptPinReentry: boolean;
   operationCheckDone: boolean;
   activeOperation: 'import' | 'restore' | 'restore-error' | 'sync-op' | 'sync-op-error' | null;
   restoreError: string | null;
@@ -252,10 +259,22 @@ export function Router({
   }
 
   if (status === 'locked') {
-    return <UnlockScreen hasPIN={hasPIN} onUnlock={refresh} />;
+    return (
+      <UnlockScreen
+        hasPIN={hasPIN}
+        pinLength={pinLength}
+        pinNeedsReentry={pinNeedsReentry}
+        onUnlock={refresh}
+      />
+    );
   }
 
   if (status === 'unlocked') {
+    // After a master-password unlock, ask once per browser session for the PIN
+    // that the browser restart (or a lockout) cleared from storage.session.
+    if (promptPinReentry && screen === 'list') {
+      return <PinReentryScreen onDone={refresh} />;
+    }
     return renderUnlockedScreen();
   }
 

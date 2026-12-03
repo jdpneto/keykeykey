@@ -5,11 +5,21 @@ import { PinPad } from '../components/PinPad.js';
 import { EyeIcon, EyeOffIcon } from '../components/icons/index.js';
 
 interface UnlockScreenProps {
+  /** A PIN is armed for this browser session. */
   hasPIN: boolean;
+  /** Digit count of the armed PIN; the pad submits on the last digit. */
+  pinLength?: number | null;
+  /** PIN unlock is on but the in-memory PIN was cleared (browser restart / lockout). */
+  pinNeedsReentry?: boolean;
   onUnlock: () => void;
 }
 
-export function UnlockScreen({ hasPIN, onUnlock }: UnlockScreenProps) {
+export function UnlockScreen({
+  hasPIN,
+  pinLength = null,
+  pinNeedsReentry = false,
+  onUnlock,
+}: UnlockScreenProps) {
   const { theme } = useTheme();
   const [usePIN, setUsePIN] = useState(false);
   const [password, setPassword] = useState('');
@@ -131,6 +141,8 @@ export function UnlockScreen({ hasPIN, onUnlock }: UnlockScreenProps) {
         <div>
           <PinPad
             onSubmit={handlePINSubmit}
+            maxLength={pinLength ?? undefined}
+            disabled={loading}
             error={
               error
                 ? attemptsRemaining !== null
@@ -210,6 +222,20 @@ export function UnlockScreen({ hasPIN, onUnlock }: UnlockScreenProps) {
             {loading ? 'Unlocking\u2026' : 'Unlock'}
           </button>
         </form>
+      )}
+
+      {!hasPIN && pinNeedsReentry && (
+        <p
+          style={{
+            fontSize: theme.typography.sizes.xs,
+            color: theme.colors.textSecondary,
+            textAlign: 'center',
+            margin: 0,
+          }}
+        >
+          PIN unlock is cleared when the browser closes. Unlock with your master password, then
+          re-enter your PIN.
+        </p>
       )}
 
       {/* Toggle between PIN and password */}

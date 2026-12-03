@@ -16,7 +16,13 @@
 import browser from 'webextension-polyfill';
 import { createVaultStore, deserializeVaultHeader, serializeVaultHeader } from '@keykeykey/core';
 import { toBase64, fromBase64 } from '@keykeykey/core/utils';
-import { loadVaultHeader, saveVaultHeader, loadSettings } from './storage.js';
+import {
+  loadVaultHeader,
+  saveVaultHeader,
+  loadSettings,
+  migrateLegacyPinStorage,
+  restrictSessionStorageToTrustedContexts,
+} from './storage.js';
 import { AutoLockManager } from './auto-lock.js';
 import { scheduleClipboardClear } from './clipboard.js';
 import type { SyncCompatibleStore } from './sync-lifecycle.js';
@@ -197,6 +203,17 @@ export function createHandlerContext(options?: HandlerContextOptions): HandlerCo
 
   // --- Lifecycle: load initial state from storage ---
   async function init(): Promise<void> {
+    // storage.session holds the PIN-wrapped DEK: keep it away from content
+    // scripts before anything is written there.
+    await restrictSessionStorageToTrustedContexts();
+    // Wipe the on-disk PIN blob left by older releases (finding H1). Runs on
+    // every service-worker start; a no-op once the legacy keys are gone.
+    try {
+      await migrateLegacyPinStorage();
+    } catch (err) {
+      console.error('[KeyKeyKey] Legacy PIN cleanup failed:', err);
+    }
+
     headerBase64 = await loadVaultHeader();
 
     // Migrate v1 headers to v2 (assigns stable vaultId)

@@ -123,8 +123,8 @@ export function QuickUnlockPrompt({ onDismiss }: Props) {
                 <View style={styles.header}>
                   <Text style={[styles.title, { color: t.colors.text }]}>Create a PIN</Text>
                   <Text style={[styles.subtitle, { color: t.colors.textSecondary }]}>
-                    Choose a 4–8 digit PIN for quick unlock. Avoid simple patterns like 1234 or
-                    0000.
+                    Choose a 6–8 digit PIN for quick unlock. Avoid simple patterns like 123456 or
+                    000000.
                   </Text>
                 </View>
 

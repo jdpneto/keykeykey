@@ -7,7 +7,8 @@ import { Router } from './router/Router.js';
 import type { VaultItem } from '@keykeykey/core';
 
 export function Popup() {
-  const { status, hasPIN, refresh } = useVaultStatus();
+  const { status, hasPIN, pinLength, pinNeedsReentry, promptPinReentry, refresh } =
+    useVaultStatus();
   const { theme } = useTheme();
 
   // Post-setup: show recovery key before going to vault
@@ -92,6 +93,9 @@ export function Popup() {
       <Router
         status={status}
         hasPIN={hasPIN}
+        pinLength={pinLength}
+        pinNeedsReentry={pinNeedsReentry}
+        promptPinReentry={promptPinReentry}
         operationCheckDone={operationCheckDone}
         activeOperation={activeOperation}
         restoreError={restoreError}

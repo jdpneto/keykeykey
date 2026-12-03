@@ -26,6 +26,14 @@ const {
   savePinData,
   updatePinAttempts,
   clearPinData,
+  withPinLock,
+  isPinEnabled,
+  setPinEnabled,
+  isPinReentryDismissed,
+  dismissPinReentry,
+  clearPinReentryDismissed,
+  restrictSessionStorageToTrustedContexts,
+  migrateLegacyPinStorage,
   loadSyncConfig,
   saveSyncConfig,
   clearSyncConfig,
@@ -138,14 +146,17 @@ describe('loadSettings / saveSettings', () => {
 });
 
 // ---------------------------------------------------------------------------
-// PIN data
+// PIN data (browser.storage.session — memory only)
 // ---------------------------------------------------------------------------
 
 describe('loadPinData / savePinData / updatePinAttempts / clearPinData', () => {
   const pinData = {
-    pinHash: 'hashedpin==',
+    wrappedDEK: 'wrappeddek==',
     salt: 'somesalt==',
     attemptsRemaining: 5,
+    pinLength: 6,
+    vaultId: 'vault-1',
+    dekFingerprint: 'AAAAAAAAAAA=',
   };
 
   it('returns null when storage is empty', async () => {
@@ -159,11 +170,72 @@ describe('loadPinData / savePinData / updatePinAttempts / clearPinData', () => {
     expect(loaded).toEqual(pinData);
   });
 
+  it('keeps the wrapped DEK, salt and attempt counter out of storage.local', async () => {
+    await savePinData(pinData);
+    await updatePinAttempts(4);
+    const local = await browserMock.storage.local.get(null);
+    expect(JSON.stringify(local)).not.toContain('wrappeddek==');
+    expect(JSON.stringify(local)).not.toContain('somesalt==');
+    expect(local).not.toHaveProperty('pin_data');
+    const session = await browserMock.storage.session.get(null);
+    expect(JSON.stringify(session)).toContain('wrappeddek==');
+  });
+
+  it('does not survive a browser restart', async () => {
+    await savePinData(pinData);
+    browserMock._restartBrowser();
+    expect(await loadPinData()).toBeNull();
+  });
+
+  it('ignores a malformed session record', async () => {
+    await browserMock.storage.session.set({ pin_session: { salt: 'x' } });
+    expect(await loadPinData()).toBeNull();
+  });
+
+  it('ignores a session record that is not bound to a vault', async () => {
+    const { vaultId: _v, dekFingerprint: _f, ...unbound } = pinData;
+    await browserMock.storage.session.set({ pin_session: unbound });
+    expect(await loadPinData()).toBeNull();
+  });
+
+  it('withPinLock runs operations one at a time, in order', async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const first = withPinLock(async () => {
+      order.push('first:start');
+      await gate;
+      order.push('first:end');
+    });
+    const second = withPinLock(async () => {
+      order.push('second');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(order).toEqual(['first:start']);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(['first:start', 'first:end', 'second']);
+  });
+
+  it('withPinLock keeps going after an operation fails', async () => {
+    await expect(
+      withPinLock(async () => {
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    await expect(withPinLock(async () => 'next')).resolves.toBe('next');
+  });
+
   it('updatePinAttempts decrements attemptsRemaining', async () => {
     await savePinData(pinData);
     await updatePinAttempts(4);
     const loaded = await loadPinData();
     expect(loaded?.attemptsRemaining).toBe(4);
+  });
+
+  it('updatePinAttempts is a no-op when no PIN is armed', async () => {
+    await updatePinAttempts(3);
+    expect(await loadPinData()).toBeNull();
   });
 
   it('updatePinAttempts wipes pin data when attempts reach 0', async () => {
@@ -178,6 +250,127 @@ describe('loadPinData / savePinData / updatePinAttempts / clearPinData', () => {
     await clearPinData();
     const loaded = await loadPinData();
     expect(loaded).toBeNull();
+  });
+});
+
+describe('pinEnabled preference (storage.local, non-secret)', () => {
+  it('defaults to false', async () => {
+    expect(await isPinEnabled()).toBe(false);
+  });
+
+  it('round-trips and survives a browser restart', async () => {
+    await setPinEnabled(true);
+    browserMock._restartBrowser();
+    expect(await isPinEnabled()).toBe(true);
+    await setPinEnabled(false);
+    expect(await isPinEnabled()).toBe(false);
+  });
+
+  it('re-entry dismissal is per browser session', async () => {
+    expect(await isPinReentryDismissed()).toBe(false);
+    await dismissPinReentry();
+    expect(await isPinReentryDismissed()).toBe(true);
+    browserMock._restartBrowser();
+    expect(await isPinReentryDismissed()).toBe(false);
+  });
+
+  it('clearPinReentryDismissed resets the dismissal', async () => {
+    await dismissPinReentry();
+    await clearPinReentryDismissed();
+    expect(await isPinReentryDismissed()).toBe(false);
+  });
+});
+
+describe('restrictSessionStorageToTrustedContexts', () => {
+  it('keeps storage.session away from content scripts', async () => {
+    await restrictSessionStorageToTrustedContexts();
+    expect(browserMock._sessionAccessLevelCalls).toEqual([{ accessLevel: 'TRUSTED_CONTEXTS' }]);
+  });
+
+  it('tolerates browsers without setAccessLevel', async () => {
+    const session = browserMock.storage.session as { setAccessLevel?: unknown };
+    const original = session.setAccessLevel;
+    delete session.setAccessLevel;
+    try {
+      await expect(restrictSessionStorageToTrustedContexts()).resolves.toBeUndefined();
+    } finally {
+      session.setAccessLevel = original;
+    }
+  });
+
+  it('swallows a rejected setAccessLevel (the default is already TRUSTED_CONTEXTS)', async () => {
+    const session = browserMock.storage.session as { setAccessLevel: unknown };
+    const original = session.setAccessLevel;
+    session.setAccessLevel = async () => {
+      throw new Error('not supported');
+    };
+    try {
+      await expect(restrictSessionStorageToTrustedContexts()).resolves.toBeUndefined();
+    } finally {
+      session.setAccessLevel = original;
+    }
+  });
+});
+
+describe('migrateLegacyPinStorage', () => {
+  const legacy = { pinHash: 'legacywrapped==', salt: 'legacysalt==', attemptsRemaining: 3 };
+
+  it('deletes the on-disk PIN blob and attempt counter', async () => {
+    await browserMock.storage.local.set({ pin_data: legacy, pin_attempts: 3 });
+    await migrateLegacyPinStorage();
+    const local = await browserMock.storage.local.get(null);
+    expect(local).not.toHaveProperty('pin_data');
+    expect(local).not.toHaveProperty('pin_attempts');
+    expect(JSON.stringify(local)).not.toContain('legacywrapped==');
+  });
+
+  it('overwrites the legacy blob before removing it (best-effort wipe)', async () => {
+    await browserMock.storage.local.set({ pin_data: legacy });
+    const writes: unknown[] = [];
+    const originalSet = browserMock.storage.local.set;
+    browserMock.storage.local.set = async (items: Record<string, unknown>) => {
+      writes.push(items);
+      return originalSet(items);
+    };
+    try {
+      await migrateLegacyPinStorage();
+    } finally {
+      browserMock.storage.local.set = originalSet;
+    }
+    const overwrite = writes.find((w) => typeof w === 'object' && w !== null && 'pin_data' in w);
+    expect(overwrite).toBeDefined();
+    expect(JSON.stringify(overwrite)).not.toContain('legacywrapped==');
+  });
+
+  it('keeps PIN unlock "enabled" so the user is asked to re-enter it', async () => {
+    await browserMock.storage.local.set({ pin_data: legacy });
+    await migrateLegacyPinStorage();
+    expect(await isPinEnabled()).toBe(true);
+    // Nothing is armed in memory: the PIN must be re-entered after a master unlock.
+    expect(await loadPinData()).toBeNull();
+  });
+
+  it('does not touch the preference when there was no legacy PIN', async () => {
+    await migrateLegacyPinStorage();
+    expect(await isPinEnabled()).toBe(false);
+    await setPinEnabled(true);
+    await migrateLegacyPinStorage();
+    expect(await isPinEnabled()).toBe(true);
+  });
+
+  it('removes a stray legacy attempt counter even without a blob', async () => {
+    await browserMock.storage.local.set({ pin_attempts: 2 });
+    await migrateLegacyPinStorage();
+    expect(await browserMock.storage.local.get('pin_attempts')).toEqual({});
+    expect(await isPinEnabled()).toBe(false);
+  });
+
+  it('is idempotent', async () => {
+    await browserMock.storage.local.set({ pin_data: legacy });
+    await migrateLegacyPinStorage();
+    await migrateLegacyPinStorage();
+    expect(await isPinEnabled()).toBe(true);
+    expect(await browserMock.storage.local.get('pin_data')).toEqual({});
   });
 });
 

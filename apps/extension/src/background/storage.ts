@@ -1,12 +1,22 @@
 /**
- * browser.storage.local persistence layer for KeyKeyKey extension.
+ * Persistence layer for KeyKeyKey extension.
  *
- * Key layout:
+ * browser.storage.local (on disk):
  *   vault_header       — serialised vault header string (base64)
  *   item_<id>          — encrypted vault item blob (one key per item)
  *   settings           — JSON-serialised Settings object
- *   pin_data           — JSON-serialised PinData object
+ *   pin_enabled        — non-secret boolean: the user turned PIN unlock on
  *   sync_config        — JSON-serialised SyncConfig object
+ *
+ * browser.storage.session (memory only, cleared when the browser closes):
+ *   pin_session            — PinData: PIN-wrapped DEK, salt, attempt counter
+ *   pin_reentry_dismissed  — the user said "not now" to re-entering the PIN
+ *
+ * The PIN-wrapped DEK must never reach storage.local. A PIN has so little
+ * entropy that anyone with a copy of the browser profile could try every PIN
+ * offline (finding H1 in docs/PQC_AUDIT_2026-12-03.md); the attempt counter
+ * cannot stop that because it sits in the same storage. Keeping both in
+ * memory means PIN unlock lasts for one browser session.
  */
 
 import browser from 'webextension-polyfill';
@@ -22,7 +32,12 @@ import { toBase64, fromBase64 } from '@keykeykey/core/utils';
 
 const KEY_VAULT_HEADER = 'vault_header';
 const KEY_SETTINGS = 'settings';
-const KEY_PIN_DATA = 'pin_data';
+const KEY_PIN_ENABLED = 'pin_enabled';
+const SESSION_KEY_PIN = 'pin_session';
+const SESSION_KEY_PIN_REENTRY_DISMISSED = 'pin_reentry_dismissed';
+/** Pre-H1 on-disk PIN keys; only read by migrateLegacyPinStorage. */
+const LEGACY_KEY_PIN_DATA = 'pin_data';
+const LEGACY_KEY_PIN_ATTEMPTS = 'pin_attempts';
 const KEY_SYNC_CONFIG = 'sync_config';
 const ITEM_PREFIX = 'item_';
 
@@ -30,10 +45,23 @@ const ITEM_PREFIX = 'item_';
 // Types
 // ---------------------------------------------------------------------------
 
+/** PIN unlock state, kept in browser.storage.session only. */
 export interface PinData {
-  pinHash: string;
+  /** DEK wrapped with the PIN-derived KEK (base64 XChaCha20-Poly1305 ciphertext). */
+  wrappedDEK: string;
+  /** Argon2id salt (base64). */
   salt: string;
+  /**
+   * Wrong-PIN guesses left. An attempt is taken before the KDF runs, so 0 can
+   * be left behind by an unlock that never finished; that counts as a lockout.
+   */
   attemptsRemaining: number;
+  /** Digit count, so the PIN pad can submit on the last digit. */
+  pinLength: number;
+  /** `vaultId` of the header the PIN was set against. */
+  vaultId: string;
+  /** dekFingerprint() of the wrapped DEK, to spot a PIN that wraps a stale DEK. */
+  dekFingerprint: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -94,20 +122,44 @@ export async function saveSettings(updates: Partial<Settings>): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// PIN data
+// PIN data (browser.storage.session — memory only)
 // ---------------------------------------------------------------------------
 
+function isPinData(value: unknown): value is PinData {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.wrappedDEK === 'string' &&
+    typeof v.salt === 'string' &&
+    typeof v.attemptsRemaining === 'number' &&
+    typeof v.pinLength === 'number' &&
+    typeof v.vaultId === 'string' &&
+    typeof v.dekFingerprint === 'string'
+  );
+}
+
+let pinQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Run PIN operations one at a time. The background answers messages
+ * concurrently, and every PIN operation reads the session PinData, awaits
+ * (Argon2id), then writes it back: without this, parallel UNLOCK_PIN calls
+ * would all start from the same attempt counter and get around the lockout.
+ */
+export function withPinLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = pinQueue.then(fn);
+  pinQueue = run.catch(() => undefined);
+  return run;
+}
+
 export async function loadPinData(): Promise<PinData | null> {
-  const result = await browser.storage.local.get(KEY_PIN_DATA);
-  const stored = result[KEY_PIN_DATA];
-  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
-    return stored as PinData;
-  }
-  return null;
+  const result = await browser.storage.session.get(SESSION_KEY_PIN);
+  const stored = result[SESSION_KEY_PIN];
+  return isPinData(stored) ? stored : null;
 }
 
 export async function savePinData(data: PinData): Promise<void> {
-  await browser.storage.local.set({ [KEY_PIN_DATA]: data });
+  await browser.storage.session.set({ [SESSION_KEY_PIN]: data });
 }
 
 export async function updatePinAttempts(attemptsRemaining: number): Promise<void> {
@@ -121,7 +173,90 @@ export async function updatePinAttempts(attemptsRemaining: number): Promise<void
 }
 
 export async function clearPinData(): Promise<void> {
-  await browser.storage.local.remove(KEY_PIN_DATA);
+  await browser.storage.session.remove(SESSION_KEY_PIN);
+}
+
+/**
+ * Keep storage.session out of content scripts. TRUSTED_CONTEXTS is already the
+ * default; setting it explicitly documents the requirement and guards against
+ * a future call that widens it. Firefox may not implement setAccessLevel; its
+ * content scripts cannot read storage.session there either.
+ */
+export async function restrictSessionStorageToTrustedContexts(): Promise<void> {
+  const session = browser.storage.session as unknown as {
+    setAccessLevel?: (options: { accessLevel: 'TRUSTED_CONTEXTS' }) => Promise<void>;
+  };
+  if (typeof session.setAccessLevel !== 'function') return;
+  try {
+    await session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+  } catch {
+    // The default access level is TRUSTED_CONTEXTS; nothing to fall back to.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PIN preference (browser.storage.local — non-secret)
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether the user turned PIN unlock on. Survives restarts so the popup can
+ * ask for the PIN again after the next master-password unlock; holds nothing
+ * that helps an attacker.
+ */
+export async function isPinEnabled(): Promise<boolean> {
+  const result = await browser.storage.local.get(KEY_PIN_ENABLED);
+  return result[KEY_PIN_ENABLED] === true;
+}
+
+export async function setPinEnabled(enabled: boolean): Promise<void> {
+  if (enabled) {
+    await browser.storage.local.set({ [KEY_PIN_ENABLED]: true });
+  } else {
+    await browser.storage.local.remove(KEY_PIN_ENABLED);
+  }
+}
+
+export async function isPinReentryDismissed(): Promise<boolean> {
+  const result = await browser.storage.session.get(SESSION_KEY_PIN_REENTRY_DISMISSED);
+  return result[SESSION_KEY_PIN_REENTRY_DISMISSED] === true;
+}
+
+export async function dismissPinReentry(): Promise<void> {
+  await browser.storage.session.set({ [SESSION_KEY_PIN_REENTRY_DISMISSED]: true });
+}
+
+export async function clearPinReentryDismissed(): Promise<void> {
+  await browser.storage.session.remove(SESSION_KEY_PIN_REENTRY_DISMISSED);
+}
+
+// ---------------------------------------------------------------------------
+// Legacy PIN migration (storage.local → nothing)
+// ---------------------------------------------------------------------------
+
+/**
+ * Remove the PIN-wrapped DEK and attempt counter that releases up to 0.0.1
+ * kept in storage.local. They cannot be moved to storage.session (the
+ * extension starts locked, so there is no DEK to re-wrap and no PIN to wrap it
+ * with), so they are deleted and `pin_enabled` is set: after the next
+ * master-password unlock the popup asks the user to re-enter their PIN.
+ *
+ * The blob is overwritten before it is removed. That is best effort only:
+ * the browser's storage backend may keep old copies on disk until compaction.
+ */
+export async function migrateLegacyPinStorage(): Promise<void> {
+  const result = await browser.storage.local.get([LEGACY_KEY_PIN_DATA, LEGACY_KEY_PIN_ATTEMPTS]);
+  const legacy = result[LEGACY_KEY_PIN_DATA];
+  const hadLegacyPin = legacy !== undefined && legacy !== null;
+  if (!hadLegacyPin && !(LEGACY_KEY_PIN_ATTEMPTS in result)) return;
+
+  if (hadLegacyPin) {
+    const filler = '0'.repeat(JSON.stringify(legacy).length);
+    await browser.storage.local.set({
+      [LEGACY_KEY_PIN_DATA]: { pinHash: filler, salt: filler, attemptsRemaining: 0 },
+    });
+  }
+  await browser.storage.local.remove([LEGACY_KEY_PIN_DATA, LEGACY_KEY_PIN_ATTEMPTS]);
+  if (hadLegacyPin) await setPinEnabled(true);
 }
 
 // ---------------------------------------------------------------------------

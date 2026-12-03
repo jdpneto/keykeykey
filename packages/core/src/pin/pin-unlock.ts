@@ -8,13 +8,19 @@
  * with XChaCha20-Poly1305. Attempt tracking and storage are the caller's
  * responsibility.
  *
- * Security: PINs have low entropy (4-8 digits). The Argon2id cost and
- * platform-side attempt lockout (MAX_PIN_ATTEMPTS) provide brute-force
- * protection.
+ * Security: a PIN has very little entropy (new PINs are 6–8 digits, about
+ * 20–26 bits; legacy PINs may be 4 digits, about 13 bits). The Argon2id cost
+ * only slows guessing down: anyone holding a copy of the wrapped DEK and salt
+ * can try every PIN offline, and the Poly1305 tag tells them when a guess is
+ * right. The attempt lockout (MAX_PIN_ATTEMPTS) is a UI control that only
+ * limits guesses made through the app; it does nothing against an offline
+ * attack. What actually protects the PinData is where the platform keeps it:
+ * memory only (extension `storage.session`) or an OS keystore that keeps it
+ * off other processes and backups.
  */
 
 import { deriveKEK, encrypt, decrypt, ARGON2_PRESETS, SALT_SIZE } from '../crypto/index.js';
-import { validatePin } from './pin-validation.js';
+import { validatePin, validatePinForUnlock } from './pin-validation.js';
 
 /** PIN data stored by the platform's storage layer. */
 export interface PinData {
@@ -24,13 +30,17 @@ export interface PinData {
   salt: Uint8Array;
 }
 
-/** Maximum PIN attempts before lockout. Exported for callers to use. */
+/**
+ * Maximum PIN attempts through the app's UI before the platform wipes its
+ * PinData and requires the master password. Not a defence against offline
+ * guessing (see the module comment).
+ */
 export const MAX_PIN_ATTEMPTS = 5;
 
 /**
  * Set up PIN-based quick unlock by wrapping the DEK.
  *
- * @param pin - The user's chosen PIN (must pass validatePin).
+ * @param pin - The user's chosen PIN (must pass validatePin: 6–8 digits, not trivial).
  * @param dek - The 32-byte DEK to protect. Not zeroed by this function.
  * @returns PinData containing the wrapped DEK and KDF salt.
  */
@@ -48,11 +58,15 @@ export async function setupPin(pin: string, dek: Uint8Array): Promise<PinData> {
 /**
  * Attempt to unwrap a DEK using a PIN.
  *
+ * PINs set up before the 6-digit minimum (4–8 digits) are still accepted here.
+ *
  * @param pin - The PIN to try.
  * @param pinData - The stored PinData from setupPin.
  * @returns The 32-byte DEK on success, or null if the PIN is wrong.
  */
 export async function unwrapDekWithPin(pin: string, pinData: PinData): Promise<Uint8Array | null> {
+  // Input that can never be a PIN is a wrong PIN; skip the Argon2id run.
+  if (!validatePinForUnlock(pin).valid) return null;
   try {
     const kek = await deriveKEK(pin, pinData.salt, ARGON2_PRESETS.pin);
     return decrypt(pinData.wrappedDEK, kek);

@@ -14,16 +14,24 @@ import type { BackgroundMessage } from '../lib/messages.js';
 const browserMock = createBrowserMock();
 vi.mock('webextension-polyfill', () => ({ default: browserMock }));
 
-// --- Speed up Argon2id for tests (override ARGON2_PRESETS.browser) ---
-vi.mock('@keykeykey/core/crypto', async (importOriginal) => {
-  const actual = (await importOriginal()) as Record<string, unknown>;
-  return {
-    ...actual,
-    ARGON2_PRESETS: {
-      ...(actual.ARGON2_PRESETS as Record<string, unknown>),
-      browser: { t: 1, m: 1024, p: 1, dkLen: 32 },
-    },
-  };
+// --- Speed up Argon2id for tests ---
+// Vault headers must carry real Argon2 params (deserializeVaultHeader rejects
+// anything below the shipped preset), so instead of shrinking the preset the
+// tests swap the KDF itself for a fast keyed hash. Different password/PIN or
+// salt still yields a different key, so wrong-password / wrong-PIN paths are
+// exercised for real.
+// When set, every KDF run waits for it (lets a test observe state mid-unlock).
+let kdfGate: Promise<void> | null = null;
+const { setArgon2Adapter } = await import('@keykeykey/core/crypto');
+setArgon2Adapter({
+  async hash(password, salt, params) {
+    if (kdfGate) await kdfGate;
+    const input = new Uint8Array(salt.length + password.length);
+    input.set(salt);
+    input.set(password, salt.length);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+    return digest.slice(0, params.dkLen);
+  },
 });
 
 const { createHandlerContext } = await import('./context.js');
@@ -34,6 +42,7 @@ type Sender = { tab?: { id?: number; url?: string } };
 let ctx: ReturnType<typeof createHandlerContext>;
 
 beforeEach(async () => {
+  kdfGate = null;
   browserMock._reset();
   ctx = createHandlerContext();
   await ctx.init();
@@ -54,6 +63,9 @@ describe('GET_STATUS', () => {
     expect(result).toEqual({
       status: 'needs_setup',
       hasPIN: false,
+      pinLength: null,
+      pinNeedsReentry: false,
+      promptPinReentry: false,
       itemCount: 0,
     });
   });
@@ -233,27 +245,461 @@ describe('DELETE_ITEM', () => {
 });
 
 // ---------------------------------------------------------------------------
-// UNLOCK_PIN
+// PIN unlock (finding H1: the PIN-wrapped DEK lives in storage.session only)
 // ---------------------------------------------------------------------------
 
+const PIN = '482917';
+const CONTENT_SCRIPT: Sender = { tab: { id: 7, url: 'https://evil.example/' } };
+
+describe('SET_PIN', () => {
+  it('requires the vault to be unlocked', async () => {
+    const result = await send({ type: 'SET_PIN', pin: PIN });
+    expect(result.error).toMatch(/unlocked/i);
+  });
+
+  it('rejects a new PIN shorter than 6 digits', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    const result = await send({ type: 'SET_PIN', pin: '4829' });
+    expect(result.error).toMatch(/6.8 digits/);
+    expect((await send({ type: 'GET_STATUS' })).hasPIN).toBe(false);
+  });
+
+  it('rejects a trivial PIN', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    const result = await send({ type: 'SET_PIN', pin: '123456' });
+    expect(result.error).toMatch(/sequential/i);
+  });
+
+  it(
+    'keeps the wrapped DEK in storage.session, never storage.local',
+    { timeout: 30_000 },
+    async () => {
+      await send({ type: 'SETUP', password: 'TestPassword123!' });
+      expect(await send({ type: 'SET_PIN', pin: PIN })).toEqual({ ok: true });
+
+      const local = await browserMock.storage.local.get(null);
+      expect(local).not.toHaveProperty('pin_data');
+      expect(local.pin_enabled).toBe(true);
+
+      const session = (await browserMock.storage.session.get('pin_session')).pin_session as Record<
+        string,
+        unknown
+      >;
+      expect(typeof session.wrappedDEK).toBe('string');
+      expect(session.attemptsRemaining).toBe(5);
+      expect(session.pinLength).toBe(6);
+      for (const value of Object.values(local)) {
+        expect(JSON.stringify(value)).not.toContain(session.wrappedDEK as string);
+      }
+
+      const status = await send({ type: 'GET_STATUS' });
+      expect(status).toMatchObject({ hasPIN: true, pinLength: 6, pinNeedsReentry: false });
+    },
+  );
+
+  it('is refused from content scripts', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    const result = await send({ type: 'SET_PIN', pin: PIN }, CONTENT_SCRIPT);
+    expect(result.error).toMatch(/content scripts/i);
+  });
+});
+
 describe('UNLOCK_PIN', () => {
-  it('should unlock with correct PIN', async () => {
+  it('should unlock with correct PIN', { timeout: 30_000 }, async () => {
     // Setup vault
     await send({ type: 'SETUP', password: 'TestPassword123!' });
 
     // Set PIN
-    await send({ type: 'SET_PIN', pin: '4829' });
+    await send({ type: 'SET_PIN', pin: PIN });
 
     // Lock
     await send({ type: 'LOCK' });
 
     // Unlock with PIN
-    const result = await send({ type: 'UNLOCK_PIN', pin: '4829' });
+    const result = await send({ type: 'UNLOCK_PIN', pin: PIN });
     expect(result.success).toBe(true);
 
     // Verify actually unlocked
     const status = await send({ type: 'GET_STATUS' });
     expect(status.status).toBe('unlocked');
+  });
+
+  it('decrements the in-memory counter on a wrong PIN', { timeout: 30_000 }, async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+
+    const result = await send({ type: 'UNLOCK_PIN', pin: '000000' });
+    expect(result.error).toMatch(/wrong pin\. 4 attempts remaining/i);
+    const session = (await browserMock.storage.session.get('pin_session')).pin_session as {
+      attemptsRemaining: number;
+    };
+    expect(session.attemptsRemaining).toBe(4);
+  });
+
+  it(
+    'locks the PIN out after the last attempt and asks for re-entry later',
+    { timeout: 30_000 },
+    async () => {
+      await send({ type: 'SETUP', password: 'TestPassword123!' });
+      await send({ type: 'SET_PIN', pin: PIN });
+      await send({ type: 'LOCK' });
+      const { pin_session } = await browserMock.storage.session.get('pin_session');
+      await browserMock.storage.session.set({
+        pin_session: { ...(pin_session as object), attemptsRemaining: 1 },
+      });
+
+      const result = await send({ type: 'UNLOCK_PIN', pin: '000000' });
+      expect(result.error).toMatch(/locked out/i);
+      expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+
+      const status = await send({ type: 'GET_STATUS' });
+      expect(status).toMatchObject({ hasPIN: false, pinNeedsReentry: true });
+    },
+  );
+
+  it('is refused from content scripts', { timeout: 30_000 }, async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    const result = await send({ type: 'UNLOCK_PIN', pin: PIN }, CONTENT_SCRIPT);
+    expect(result.error).toMatch(/content scripts/i);
+    expect((await send({ type: 'GET_STATUS' })).status).toBe('locked');
+  });
+
+  it('a legacy 4-digit PIN armed in the session still unlocks', { timeout: 30_000 }, async () => {
+    // Only reachable through the core legacy path, but UNLOCK_PIN must not
+    // apply the new-PIN length rule to an existing PIN.
+    const { deriveKEK, encrypt, ARGON2_PRESETS, SALT_SIZE } =
+      await import('@keykeykey/core/crypto');
+    const { toBase64 } = await import('@keykeykey/core/utils');
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    const dek = ctx.store.getState().getDEK();
+    const salt = crypto.getRandomValues(new Uint8Array(SALT_SIZE));
+    const kek = await deriveKEK('4829', salt, ARGON2_PRESETS.pin);
+    const { dekFingerprint } = await import('@keykeykey/core/pin');
+    await browserMock.storage.session.set({
+      pin_session: {
+        wrappedDEK: toBase64(encrypt(dek, kek)),
+        salt: toBase64(salt),
+        attemptsRemaining: 5,
+        pinLength: 4,
+        vaultId: ctx.store.getState().header!.vaultId,
+        dekFingerprint: dekFingerprint(dek),
+      },
+    });
+    await send({ type: 'LOCK' });
+    expect((await send({ type: 'UNLOCK_PIN', pin: '4829' })).success).toBe(true);
+  });
+
+  async function sessionAttempts(): Promise<number | undefined> {
+    const { pin_session } = await browserMock.storage.session.get('pin_session');
+    return (pin_session as { attemptsRemaining?: number } | undefined)?.attemptsRemaining;
+  }
+
+  it('a wrong PIN then the correct PIN unlocks and resets the counter', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+
+    expect((await send({ type: 'UNLOCK_PIN', pin: '000000' })).error).toMatch(/4 attempts/);
+    expect((await send({ type: 'UNLOCK_PIN', pin: PIN })).success).toBe(true);
+    expect(await sessionAttempts()).toBe(5);
+  });
+
+  it('parallel wrong PINs each use up an attempt', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+
+    const results = await Promise.all(
+      Array.from({ length: 3 }, () => send({ type: 'UNLOCK_PIN', pin: '000000' })),
+    );
+    expect(results.map((r) => r.error).sort()).toEqual([
+      'Wrong PIN. 2 attempts remaining.',
+      'Wrong PIN. 3 attempts remaining.',
+      'Wrong PIN. 4 attempts remaining.',
+    ]);
+    expect(await sessionAttempts()).toBe(2);
+  });
+
+  it('parallel wrong PINs past the limit lock the PIN out', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => send({ type: 'UNLOCK_PIN', pin: '000000' })),
+    );
+    const errors = results.map((r) => String(r.error));
+    expect(errors.filter((e) => /^Wrong PIN/.test(e))).toHaveLength(4);
+    expect(errors.filter((e) => /locked out/i.test(e))).toHaveLength(1);
+    expect(errors.filter((e) => /not available/i.test(e))).toHaveLength(3);
+    expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+    // The correct PIN no longer works either.
+    expect((await send({ type: 'UNLOCK_PIN', pin: PIN })).success).toBeUndefined();
+  });
+
+  it('counts the attempt before the slow KDF runs', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+
+    let release!: () => void;
+    kdfGate = new Promise((resolve) => (release = resolve));
+    const pending = send({ type: 'UNLOCK_PIN', pin: PIN });
+    for (let i = 0; i < 50 && (await sessionAttempts()) !== 4; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    // A service worker killed mid-KDF still has the guess counted.
+    expect(await sessionAttempts()).toBe(4);
+    release();
+    expect((await pending).success).toBe(true);
+    expect(await sessionAttempts()).toBe(5);
+  });
+
+  it('an attempt left at 0 by an interrupted unlock is a lockout', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    const { pin_session } = await browserMock.storage.session.get('pin_session');
+    await browserMock.storage.session.set({
+      pin_session: { ...(pin_session as object), attemptsRemaining: 0 },
+    });
+
+    expect((await send({ type: 'UNLOCK_PIN', pin: PIN })).error).toMatch(/locked out/i);
+    expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+  });
+});
+
+describe('PIN bound to the vault it wraps', () => {
+  const PASSWORD = 'TestPassword123!';
+
+  async function replaceHeaderWithAnotherVault(): Promise<void> {
+    const { createVaultHeader, generateRecoveryKey, serializeVaultHeader, ARGON2_PRESETS } =
+      await import('@keykeykey/core/crypto');
+    const { toBase64 } = await import('@keykeykey/core/utils');
+    const { header } = await createVaultHeader(
+      'OtherPassword456!',
+      generateRecoveryKey().raw,
+      ARGON2_PRESETS.browser,
+    );
+    const b64 = toBase64(serializeVaultHeader(header));
+    await browserMock.storage.local.set({ vault_header: b64 });
+    ctx.headerBase64 = b64;
+  }
+
+  async function expectPinNeedsReentry(): Promise<void> {
+    expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+    expect((await browserMock.storage.local.get('pin_enabled')).pin_enabled).toBe(true);
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({
+      hasPIN: false,
+      pinNeedsReentry: true,
+    });
+  }
+
+  it('SET_PIN records the vault and DEK the PIN wraps', async () => {
+    const { dekFingerprint } = await import('@keykeykey/core/pin');
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    const { pin_session } = await browserMock.storage.session.get('pin_session');
+    expect(pin_session).toMatchObject({
+      vaultId: ctx.store.getState().header!.vaultId,
+      dekFingerprint: dekFingerprint(ctx.store.getState().getDEK()),
+    });
+  });
+
+  it('refuses a PIN armed for a vault that sync has since replaced', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    await replaceHeaderWithAnotherVault();
+
+    const result = await send({ type: 'UNLOCK_PIN', pin: PIN });
+    expect(result.error).toBe('PIN is out of date. Use your master password.');
+    expect((await send({ type: 'GET_STATUS' })).status).toBe('locked');
+    await expectPinNeedsReentry();
+  });
+
+  it('refuses a PIN whose DEK does not match the recorded fingerprint', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    const { pin_session } = await browserMock.storage.session.get('pin_session');
+    await browserMock.storage.session.set({
+      pin_session: { ...(pin_session as object), dekFingerprint: 'AAAAAAAAAAA=' },
+    });
+
+    const result = await send({ type: 'UNLOCK_PIN', pin: PIN });
+    expect(result.error).toMatch(/out of date/i);
+    expect((await send({ type: 'GET_STATUS' })).status).toBe('locked');
+    await expectPinNeedsReentry();
+  });
+
+  it('a master-password unlock drops a PIN that wraps another DEK', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    const { pin_session } = await browserMock.storage.session.get('pin_session');
+    await browserMock.storage.session.set({
+      pin_session: { ...(pin_session as object), dekFingerprint: 'AAAAAAAAAAA=' },
+    });
+
+    expect(await send({ type: 'UNLOCK', password: PASSWORD })).toEqual({ ok: true });
+    await expectPinNeedsReentry();
+  });
+
+  it('a master-password unlock keeps a PIN that matches the vault', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'LOCK' });
+    await send({ type: 'UNLOCK', password: PASSWORD });
+    expect((await send({ type: 'GET_STATUS' })).hasPIN).toBe(true);
+  });
+
+  it('REPLACE_LOCAL clears the session PIN once the cloud vault is in place', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    ctx.getLifecycle = (() => ({
+      replaceLocal: async () => ({ success: true }),
+    })) as unknown as typeof ctx.getLifecycle;
+
+    expect((await send({ type: 'REPLACE_LOCAL' })).success).toBe(true);
+    await expectPinNeedsReentry();
+  });
+
+  it('a failed REPLACE_LOCAL keeps the session PIN', async () => {
+    await send({ type: 'SETUP', password: PASSWORD });
+    await send({ type: 'SET_PIN', pin: PIN });
+    ctx.getLifecycle = (() => ({
+      replaceLocal: async () => ({ success: false, error: 'offline' }),
+    })) as unknown as typeof ctx.getLifecycle;
+
+    await send({ type: 'REPLACE_LOCAL' });
+    expect((await send({ type: 'GET_STATUS' })).hasPIN).toBe(true);
+  });
+
+  it('RESTORE_FROM_CLOUD clears any session PIN', async () => {
+    await browserMock.storage.session.set({
+      pin_session: {
+        wrappedDEK: 'AA==',
+        salt: 'AA==',
+        attemptsRemaining: 5,
+        pinLength: 6,
+        vaultId: 'old',
+        dekFingerprint: 'AAAAAAAAAAA=',
+      },
+    });
+    ctx.initLifecycle = (() => ({
+      restoreFromCloud: async () => ({ success: true }),
+    })) as unknown as typeof ctx.initLifecycle;
+
+    const result = await send({
+      type: 'RESTORE_FROM_CLOUD',
+      config: { provider: 'webdav' } as never,
+      masterPassword: PASSWORD,
+    });
+    expect(result.success).toBe(true);
+    expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+  });
+});
+
+describe('PIN after a browser restart', () => {
+  async function setUpPinAndRestart(): Promise<void> {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    browserMock._restartBrowser();
+    ctx = createHandlerContext();
+    await ctx.init();
+  }
+
+  it(
+    'PIN unlock is unavailable and the user is told to use the master password',
+    { timeout: 30_000 },
+    async () => {
+      await setUpPinAndRestart();
+      const status = await send({ type: 'GET_STATUS' });
+      expect(status).toMatchObject({
+        status: 'locked',
+        hasPIN: false,
+        pinLength: null,
+        pinNeedsReentry: true,
+        promptPinReentry: true,
+      });
+      const result = await send({ type: 'UNLOCK_PIN', pin: PIN });
+      expect(result.error).toMatch(/master password/i);
+    },
+  );
+
+  it('re-entering the PIN after a master unlock re-arms it', { timeout: 30_000 }, async () => {
+    await setUpPinAndRestart();
+    await send({ type: 'UNLOCK', password: 'TestPassword123!' });
+    expect(await send({ type: 'SET_PIN', pin: PIN })).toEqual({ ok: true });
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({
+      hasPIN: true,
+      pinNeedsReentry: false,
+      promptPinReentry: false,
+    });
+    await send({ type: 'LOCK' });
+    expect((await send({ type: 'UNLOCK_PIN', pin: PIN })).success).toBe(true);
+  });
+
+  it('"Not now" hides the prompt for this browser session only', { timeout: 30_000 }, async () => {
+    await setUpPinAndRestart();
+    await send({ type: 'UNLOCK', password: 'TestPassword123!' });
+    expect(await send({ type: 'DISMISS_PIN_REENTRY' })).toEqual({ ok: true });
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({
+      pinNeedsReentry: true,
+      promptPinReentry: false,
+    });
+    browserMock._restartBrowser();
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({ promptPinReentry: true });
+  });
+
+  it('REMOVE_PIN turns PIN unlock off entirely', { timeout: 30_000 }, async () => {
+    await setUpPinAndRestart();
+    await send({ type: 'UNLOCK', password: 'TestPassword123!' });
+    expect(await send({ type: 'REMOVE_PIN' })).toEqual({ ok: true });
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({
+      hasPIN: false,
+      pinNeedsReentry: false,
+      promptPinReentry: false,
+    });
+    expect(await browserMock.storage.local.get('pin_enabled')).toEqual({});
+  });
+});
+
+describe('startup', () => {
+  it('migrates a legacy on-disk PIN: wipes it and asks for re-entry', async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await browserMock.storage.local.set({
+      pin_data: { pinHash: 'legacywrapped==', salt: 'legacysalt==', attemptsRemaining: 5 },
+    });
+    ctx = createHandlerContext();
+    await ctx.init();
+
+    const local = await browserMock.storage.local.get(null);
+    expect(local).not.toHaveProperty('pin_data');
+    expect(local.pin_enabled).toBe(true);
+    expect(await send({ type: 'GET_STATUS' })).toMatchObject({
+      status: 'locked',
+      hasPIN: false,
+      pinNeedsReentry: true,
+    });
+  });
+
+  it('restricts storage.session to trusted extension contexts', async () => {
+    expect(browserMock._sessionAccessLevelCalls).toEqual([{ accessLevel: 'TRUSTED_CONTEXTS' }]);
+  });
+});
+
+describe('RESET_VAULT (PIN)', () => {
+  it('clears the PIN and the pinEnabled preference', { timeout: 30_000 }, async () => {
+    await send({ type: 'SETUP', password: 'TestPassword123!' });
+    await send({ type: 'SET_PIN', pin: PIN });
+    await send({ type: 'RESET_VAULT' });
+    expect(await browserMock.storage.session.get('pin_session')).toEqual({});
+    expect(await browserMock.storage.local.get('pin_enabled')).toEqual({});
   });
 });
 

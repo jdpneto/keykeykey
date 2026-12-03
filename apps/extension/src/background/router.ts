@@ -91,6 +91,7 @@ const ROUTES: Record<string, Handler> = {
   UPDATE_SETTINGS: settings.updateSettings as Handler,
   SET_PIN: settings.setPin as Handler,
   REMOVE_PIN: settings.removePin as Handler,
+  DISMISS_PIN_REENTRY: settings.dismissPinReentry as Handler,
   GENERATE_PASSWORD: settings.generatePasswordHandler as Handler,
   GET_ACTIVE_TAB_URL: settings.getActiveTabUrl as Handler,
   CAPTURE_VISIBLE_TAB: settings.captureVisibleTab as Handler,

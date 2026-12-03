@@ -67,6 +67,9 @@ const defaultSyncStatus = {
 const defaultStatus = {
   status: 'unlocked',
   hasPIN: false,
+  pinLength: null,
+  pinNeedsReentry: false,
+  promptPinReentry: false,
   itemCount: 0,
 };
 
@@ -219,6 +222,52 @@ describe('SettingsScreen', () => {
 
     await waitFor(() => {
       expect(mockSendMessage).toHaveBeenCalledWith({ type: 'REMOVE_PIN' });
+    });
+  });
+
+  it('rejects a new PIN shorter than 6 digits without contacting the background', async () => {
+    renderSettings();
+    await waitFor(() => screen.getByText('Set PIN'));
+    fireEvent.click(screen.getByText('Set PIN'));
+    fireEvent.change(screen.getByPlaceholderText('Enter PIN'), { target: { value: '4829' } });
+    fireEvent.change(screen.getByPlaceholderText('Confirm PIN'), { target: { value: '4829' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
+    await waitFor(() => {
+      expect(screen.getByText(/6–8 digits/)).toBeInTheDocument();
+    });
+    expect(mockSendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'SET_PIN' }));
+  });
+
+  it('sends SET_PIN for a valid 6-digit PIN', async () => {
+    renderSettings();
+    await waitFor(() => screen.getByText('Set PIN'));
+    fireEvent.click(screen.getByText('Set PIN'));
+    fireEvent.change(screen.getByPlaceholderText('Enter PIN'), { target: { value: '135790' } });
+    fireEvent.change(screen.getByPlaceholderText('Confirm PIN'), { target: { value: '135790' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set PIN' }));
+    await waitFor(() => {
+      expect(mockSendMessage).toHaveBeenCalledWith({ type: 'SET_PIN', pin: '135790' });
+    });
+  });
+
+  it('tells the user the PIN is cleared when the browser closes', async () => {
+    renderSettings();
+    await waitFor(() => screen.getByText('Set PIN'));
+    expect(screen.getByText(/until you close the browser/i)).toBeInTheDocument();
+  });
+
+  it('offers to re-enter the PIN when it was cleared by a browser restart', async () => {
+    mockSendMessage.mockImplementation((msg: { type: string }) => {
+      if (msg.type === 'GET_SETTINGS') return Promise.resolve({ settings: defaultSettings });
+      if (msg.type === 'GET_SYNC_STATUS') return Promise.resolve(defaultSyncStatus);
+      if (msg.type === 'GET_STATUS')
+        return Promise.resolve({ ...defaultStatus, pinNeedsReentry: true });
+      return Promise.resolve({ ok: true });
+    });
+    renderSettings();
+    await waitFor(() => {
+      expect(screen.getByText('Re-enter PIN')).toBeInTheDocument();
+      expect(screen.getByText('Remove PIN')).toBeInTheDocument();
     });
   });
 

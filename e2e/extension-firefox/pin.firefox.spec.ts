@@ -4,7 +4,7 @@
  * Chromium version: the driver is per-test, so splitting across two
  * `test()` calls would lose the PIN config).
  *
- * PinPad defaults to `maxLength=6`, so the test uses a 6-digit PIN.
+ * New PINs are 6–8 digits; the PinPad submits on the PIN's last digit.
  */
 import { afterEach, beforeEach, describe, test } from 'vitest';
 import { By, until } from 'selenium-webdriver';

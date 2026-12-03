@@ -130,21 +130,15 @@ struct UnlockView: View {
                         .disabled(pin.count < 4)
                     }
                 }
-                // Auto-submit when the PIN hits exactly 4 digits — mirrors
-                // the iOS lock-screen UX. A SwiftUI SecureField eats taps
-                // inside its sibling VStack (its selection menu intercepts
-                // anything within its parent's bounds), so relying on the
-                // Unlock button alone was unreliable. KeyKeyKey PINs are
-                // fixed at 4 digits so this doesn't cut off longer PINs.
-                .onChange(of: pin) { _, newValue in
-                    if newValue.count == 4 {
-                        focusedField = nil
-                        onPinUnlock(newValue)
-                    }
-                }
+                // No auto-submit: PINs are variable length (new PINs 6-8
+                // digits, legacy PINs 4-8), so submitting at any fixed count
+                // would send a truncated PIN and burn an attempt. The user
+                // submits with the keyboard Done button or one of the Unlock
+                // buttons; the nav-bar Unlock sits outside the SecureField's
+                // hierarchy so its taps are never swallowed by the field.
             Button("Unlock") {
                 focusedField = nil
-                onPinUnlock(pin)
+                if pin.count >= 4 { onPinUnlock(pin) }
             }
             .buttonStyle(.borderedProminent)
             .disabled(pin.count < 4)
