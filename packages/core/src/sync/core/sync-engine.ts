@@ -465,6 +465,10 @@ export class SyncEngine {
             const json = new TextDecoder().decode(plainBytes);
             const parsed = JSON.parse(json) as unknown;
             const validated = VaultItemSchema.parse(parsed);
+            // The id inside the authenticated plaintext must match the
+            // manifest key it was stored under; otherwise a swapped or
+            // duplicated entry could overwrite a different local item.
+            if (validated.id !== id) continue;
             itemsToPull.push(validated);
             pulled++;
           } catch {

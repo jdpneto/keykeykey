@@ -143,7 +143,8 @@ describe('SyncEngine', () => {
       'preserves remote item hashes when a fresh engine does not upload unchanged items',
       { timeout: 30_000 },
       async () => {
-        const restoreParams: Argon2Params = { t: 1, m: 8192, p: 1, dkLen: 32 };
+        // restoreFromCloud validates the params, so this test needs the shipped preset.
+        const restoreParams: Argon2Params = { t: 2, m: 19_456, p: 1, dkLen: 32 };
         const restorePassword = 'sync-restore-test';
         const { raw: recoveryRaw } = generateRecoveryKey();
         const { header } = await createVaultHeader(MASTER_PASSWORD, recoveryRaw, restoreParams);
@@ -629,6 +630,53 @@ describe('SyncEngine path traversal protection', () => {
 
     expect(result.pulled).toBe(0);
     expect(store.getState().items.map((item) => item.id)).not.toContain(remoteItem.id);
+  });
+
+  it('should skip a remote item whose authenticated id differs from its manifest key', async () => {
+    const adapter = new MemoryAdapter();
+    const store = await makeUnlockedStore();
+    const syncStore = Object.assign(store, { getVaultId: () => 'test-vault-id' });
+    const engine = new SyncEngine(await makeSyncEngineOptions(adapter, syncStore));
+    const { mek, syncSalt } = await ensureMek();
+
+    // A local item, and a remote entry listed under a *different* id whose
+    // ciphertext is a newer copy claiming to be the local item.
+    const localId = store.getState().addItem({
+      type: 'credential',
+      name: 'Local',
+      tags: [],
+      favorite: false,
+      username: 'u',
+      password: 'local-pass',
+    });
+    const later = new Date(Date.now() + 60_000).toISOString();
+    const manifestKey = '22222222-2222-4222-8222-222222222222';
+    const impostor = {
+      ...store.getState().items.find((i) => i.id === localId)!,
+      name: 'Impostor',
+      updatedAt: later,
+    };
+    const encrypted = encrypt(
+      new TextEncoder().encode(JSON.stringify(impostor)),
+      store.getState().getDEK(),
+    );
+    await adapter.writeItem(manifestKey, encrypted);
+    const manifest: SyncManifest = {
+      version: 2,
+      lastModified: later,
+      vaultId: 'test-vault-id',
+      items: { [manifestKey]: { updatedAt: later, hash: hashEncryptedItem(encrypted) } },
+      tombstones: {},
+    };
+    await adapter.writeVaultBlob(
+      encryptVaultBlob(manifest, TEST_HEADER_BYTES, mek, syncSalt, TEST_PARAMS),
+    );
+
+    const result = await engine.sync();
+
+    expect(result.pulled).toBe(0);
+    const items = store.getState().items;
+    expect(items.map((i) => i.name)).toEqual(['Local']);
   });
 
   it('should skip malformed item IDs from remote manifest during pull', async () => {

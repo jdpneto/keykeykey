@@ -14,7 +14,11 @@ import { deriveKEK } from '../crypto/kdf.js';
 import { SALT_SIZE } from '../crypto/constants.js';
 import type { Argon2Params } from '../crypto/constants.js';
 
-/** Backup argon2 params — lighter than vault to keep UX snappy. */
+/**
+ * Backup Argon2id params — identical to the shipped vault preset (t=2, 19 MiB,
+ * p=1). Written into each backup's preamble, so a future bump stays readable;
+ * the importer bounds-checks them with `validateArgon2Params`.
+ */
 const BACKUP_ARGON2_PARAMS: Argon2Params = { t: 2, m: 19_456, p: 1, dkLen: 32 };
 
 /** Size of the preamble: 16 (salt) + 16 (4 × uint32 params). */
