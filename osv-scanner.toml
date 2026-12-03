@@ -1,6 +1,7 @@
 # Active ignores — each must name the advisory, a dated ignoreUntil and a reason.
 # Re-check on or before the ignoreUntil date and drop as soon as the vulnerable
-# version leaves the lockfile. There are currently none.
+# version leaves the lockfile. The active ones (below the history) all come from
+# the desktop Cargo.lock, which CI scans since 2026-12-03 (PQC audit M3).
 # Past ignores (turbo GHSA-3qcw-2rhx-2726 / GHSA-hcf7-66rw-9f5r) were removed
 # 2026-06-10 when turbo 2.9.17 became installable. decode-uri-component
 # GHSA-vcc3-ghjq-m6fr (and its local patch) were dropped with Expo SDK 58, whose
@@ -9,3 +10,30 @@
 # dropped 2026-12-03 when the 'node-forge@<1.4.4' override moved it to 1.4.4.
 # zod GHSA-mrhx-c7xc-m3w5 (zod 3.25.76 via @expo/cli) was dropped 2026-12-03 with
 # the Expo SDK 58.0.26 patch alignment: @expo/cli 58.1.21 no longer depends on zod.
+
+# --- apps/desktop/src-tauri/Cargo.lock -------------------------------------
+# glib 0.18 / proc-macro-error 1.0 come from Tauri's Linux GTK stack (gtk-rs
+# 0.18 via wry/muda/tao). Moving to glib >= 0.20 is blocked on Tauri 2.13,
+# which is still inside the release-age window and which
+# tauri-plugin-mcp-bridge (pinned ~2.12) does not accept yet. Linux-only, and
+# the unsound glib API (VariantStrIter) is never called by our code or Tauri's
+# code paths we use. Drop when Tauri 2.13+ lands.
+# RUSTSEC-2024-0429 is the same advisory: osv-scanner groups the aliases under
+# the GHSA id, so this one entry filters both (a separate RUSTSEC-2024-0429
+# entry is reported as an "unused ignore").
+[[IgnoredVulns]]
+id = "GHSA-wrw7-89jp-8q8g"
+ignoreUntil = 2027-01-15
+reason = "glib 0.18.5 VariantStrIter unsoundness (RUSTSEC-2024-0429): Linux-only, API never called; glib >= 0.20 blocked on Tauri 2.13 (+ mcp-bridge pin ~2.12)."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+ignoreUntil = 2027-01-15
+reason = "proc-macro-error 1.0.4 is unmaintained (informational), build-time only via glib-macros 0.18; goes away with the glib bump blocked on Tauri 2.13."
+
+# chrono is a weak-optional entry in the lockfile that is never compiled
+# (`cargo tree -i chrono --target all` prints nothing).
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-01-15
+reason = "chrono 0.4.45: weak-optional Cargo.lock entry, never compiled into the desktop app."
