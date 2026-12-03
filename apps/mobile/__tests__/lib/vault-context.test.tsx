@@ -34,6 +34,7 @@ jest.mock('../../lib/storage', () => ({
   deletePinAttempts: jest.fn(),
   setQuickUnlockPromptShown: jest.fn(),
   isQuickUnlockPromptShown: jest.fn().mockResolvedValue(false),
+  migrateKeychainAccessibility: jest.fn().mockResolvedValue(undefined),
 }));
 
 // Import after mock declaration
@@ -53,6 +54,8 @@ const mockStorage = jest.requireMock('../../lib/storage') as {
   isBiometricEnabled: jest.Mock;
   deletePinData: jest.Mock;
   deletePinAttempts: jest.Mock;
+  loadPinData: jest.Mock;
+  migrateKeychainAccessibility: jest.Mock;
 };
 
 // Mock @keykeykey/core/sync (SyncLifecycle)
@@ -216,6 +219,21 @@ describe('VaultProvider', () => {
 
     expect(result.current.status).toBe('locked');
     expect(mockStoreState.loadHeader).toHaveBeenCalled();
+  });
+
+  it('migrates iOS keychain items to device-only before reading PIN state (audit L3)', async () => {
+    mockStorage.isVaultSetupComplete.mockResolvedValue(true);
+    mockStorage.loadVaultHeader.mockResolvedValue('AQID');
+
+    const { result } = await renderHook(() => useVault(), { wrapper });
+    await act(async () => {
+      await result.current.initialize();
+    });
+
+    expect(mockStorage.migrateKeychainAccessibility).toHaveBeenCalledTimes(1);
+    expect(mockStorage.migrateKeychainAccessibility.mock.invocationCallOrder[0]).toBeLessThan(
+      mockStorage.loadPinData.mock.invocationCallOrder[0],
+    );
   });
 
   it('transitions to needs_setup when header is missing despite flag', async () => {

@@ -79,6 +79,13 @@ class CredentialProviderViewController: ASCredentialProviderViewController {
 
     private func showUnlockUI() {
         let authMethod = VaultAccess.availableAuthMethod()
+        // Neither biometric nor PIN is configured. Master-password unlock is
+        // not implemented in the appex, so send the user to the main app
+        // instead of showing a password field that cannot work.
+        if authMethod == .masterPassword {
+            showOpenAppToUnlock(.notConfigured)
+            return
+        }
         let hasPin = KeychainHelper.exists(key: KeychainHelper.pinDataKey)
         let unlockView = UnlockView(
             authMethod: authMethod,
@@ -97,16 +104,27 @@ class CredentialProviderViewController: ASCredentialProviderViewController {
     }
 
     private func handleBiometricUnlock() {
-        guard let dek = VaultAccess.unlockWithBiometric() else {
-            // Biometric failed, fall back to PIN or master password
-            let fallback = KeychainHelper.read(key: KeychainHelper.pinDataKey) != nil
-                ? VaultAccess.AuthMethod.pin
-                : VaultAccess.AuthMethod.masterPassword
-            showUnlockUIWithMethod(fallback)
+        let result = VaultAccess.unlockWithBiometric()
+        if case .success(let dek) = result {
+            self.dek = dek
+            showCredentialList()
             return
         }
-        self.dek = dek
-        showCredentialList()
+        // Biometric unlock did not work: fall back to PIN when one is
+        // configured. Otherwise offer a retry only when one can succeed,
+        // and point at the main app.
+        if KeychainHelper.exists(key: KeychainHelper.pinDataKey) {
+            showUnlockUIWithMethod(.pin)
+            return
+        }
+        switch result {
+        case .retryable:
+            showOpenAppToUnlock(.biometricFailed)
+        case .expired:
+            showOpenAppToUnlock(.biometricExpired)
+        case .unavailable, .success:
+            showOpenAppToUnlock(.biometricUnavailable)
+        }
     }
 
     private func handlePinUnlock(pin: String) {
@@ -184,14 +202,27 @@ class CredentialProviderViewController: ASCredentialProviderViewController {
     }
 
     private func handlePasswordUnlock(password: String) {
-        // TODO: Implement master password KDF when Argon2 is linked
-        let diagnostic = KeychainHelper.diagnosticReport()
-        showUnsupportedAlert(
-            "DIAG:\n\(diagnostic)\n\n(Screenshot this alert to debug extension keychain access.)"
+        // TODO: Implement master-password unlock once the appex can run the
+        // master-password Argon2id derivation. Until then no screen offers a
+        // password field (see showUnlockUI), so this is only a safety net.
+        showOpenAppToUnlock(.notConfigured)
+    }
+
+    private func showOpenAppToUnlock(_ reason: OpenAppToUnlockView.Reason) {
+        dismissChildViewControllers()
+        let view = OpenAppToUnlockView(
+            reason: reason,
+            onRetryBiometric: { [weak self] in self?.handleBiometricUnlock() },
+            onCancel: { [weak self] in self?.cancelAndDismiss() }
         )
+        presentChildViewController(UIHostingController(rootView: view))
     }
 
     private func showUnlockUIWithMethod(_ method: VaultAccess.AuthMethod) {
+        if method == .masterPassword {
+            showOpenAppToUnlock(.notConfigured)
+            return
+        }
         dismissChildViewControllers()
         let unlockView = UnlockView(
             authMethod: method,
@@ -426,5 +457,85 @@ class CredentialProviderViewController: ASCredentialProviderViewController {
             self?.cancelAndDismiss()
         })
         present(alert, animated: true)
+    }
+}
+
+/// Shown when the vault can only be opened with the master password, which
+/// the AutoFill extension cannot derive yet. Points the user at the main app
+/// rather than at a dead-end password field.
+private struct OpenAppToUnlockView: View {
+    enum Reason {
+        /// Neither Face ID nor a PIN is set up for AutoFill.
+        case notConfigured
+        /// Face ID was cancelled or did not match; a retry can succeed.
+        case biometricFailed
+        /// The Face ID key passed its 14-day limit.
+        case biometricExpired
+        /// The Face ID key is missing or no longer usable on this iPhone.
+        case biometricUnavailable
+    }
+
+    let reason: Reason
+    let onRetryBiometric: () -> Void
+    let onCancel: () -> Void
+
+    private var title: String {
+        switch reason {
+        case .notConfigured: return "Open KeyKeyKey to unlock"
+        case .biometricFailed: return "Face ID didn't unlock KeyKeyKey"
+        case .biometricExpired: return "Face ID unlock has expired"
+        case .biometricUnavailable: return "Face ID unlock is no longer set up"
+        }
+    }
+
+    private var message: String {
+        switch reason {
+        case .notConfigured:
+            return "AutoFill unlocks with Face ID or a PIN. Open the KeyKeyKey app, "
+                + "unlock it with your master password, and turn on Face ID or a "
+                + "PIN in Settings."
+        case .biometricFailed:
+            return "Try Face ID again, or open the KeyKeyKey app and unlock it with "
+                + "your master password."
+        case .biometricExpired:
+            return "For your security, Face ID unlock in AutoFill expires after 14 days. "
+                + "Open the KeyKeyKey app, unlock it with your master password, and "
+                + "turn Face ID on again in Settings."
+        case .biometricUnavailable:
+            return "Face ID unlock can't be used on this iPhone anymore, for example "
+                + "after a restore or a Face ID change. Open the KeyKeyKey app, unlock "
+                + "it with your master password, and turn Face ID on again in Settings."
+        }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 16) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 48))
+                    .foregroundColor(.accentColor)
+                Text(title)
+                    .font(.title3.bold())
+                    .multilineTextAlignment(.center)
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                // Only a cancelled or failed prompt can succeed on retry; an
+                // expired or missing key would bring this screen straight back.
+                if reason == .biometricFailed {
+                    Button("Try Face ID Again", action: onRetryBiometric)
+                        .buttonStyle(.borderedProminent)
+                        .padding(.top, 8)
+                }
+            }
+            .padding()
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                }
+            }
+        }
     }
 }

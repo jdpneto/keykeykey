@@ -36,7 +36,6 @@ struct VaultAccess {
     }
 
     static func availableAuthMethod() -> AuthMethod {
-        KeychainHelper.diagnosticDump()
         if KeychainHelper.isBiometricConfigured() {
             return .biometric
         }
@@ -46,29 +45,51 @@ struct VaultAccess {
         return .masterPassword
     }
 
-    static func unlockWithBiometric() -> Data? {
+    enum BiometricUnlockResult {
+        case success(Data)
+        /// The user cancelled the prompt or Face ID did not match. Trying
+        /// again can succeed.
+        case retryable
+        /// The stored key is older than the 14-day limit (same limit as
+        /// `MAX_DEK_AGE_MS` in packages/core/src/biometric/dek-payload.ts).
+        /// It has to be turned on again in the main app.
+        case expired
+        /// No usable key: missing (e.g. a backup restored onto a new phone
+        /// brings neither the device-only key nor, since the L3 fix, the
+        /// flag), invalidated by a biometry change, or corrupt. Retrying
+        /// cannot help.
+        case unavailable
+    }
+
+    static func unlockWithBiometric() -> BiometricUnlockResult {
         // The biometric DEK keychain item carries its own ACL
         // (.biometryCurrentSet) — SecItemCopyMatching raises the Face ID /
         // Touch ID prompt automatically. No LAContext dance at the API
-        // boundary; cancel / failure surfaces as `nil`.
-        guard let dekData = KeychainHelper.readBiometricDEK() else {
-            return nil
+        // boundary.
+        let read = KeychainHelper.readBiometricDEK()
+        guard let dekData = read.data else {
+            switch read.status {
+            case errSecUserCanceled, errSecAuthFailed:
+                return .retryable
+            default:
+                return .unavailable
+            }
         }
         guard let json = try? JSONSerialization.jsonObject(with: dekData) as? [String: String],
               let dekBase64 = json["dek"],
               let dek = Data(base64Encoded: dekBase64) else {
-            return nil
+            return .unavailable
         }
         if let savedAt = json["savedAt"],
            let savedDate = ISO8601DateFormatter().date(from: savedAt),
            Date().timeIntervalSince(savedDate) > 14 * 24 * 60 * 60 {
             var mutableDek = dek
             mutableDek.resetBytes(in: 0..<mutableDek.count)
-            return nil
+            return .expired
         }
         var mutableDekData = dekData
         mutableDekData.resetBytes(in: 0..<mutableDekData.count)
-        return dek
+        return .success(dek)
     }
 
     /// Decrypt vault credentials and return those matching the given app identifier or domain.
@@ -115,7 +136,7 @@ struct VaultAccess {
         let items: [EncryptedItem]
         do {
             items = try readCredentials()
-        } catch DatabaseError.notFound(let msg) {
+        } catch DatabaseError.notFound {
             throw VaultAccessError.databaseNotFound
         } catch DatabaseError.openFailed(let msg) {
             throw VaultAccessError.databaseCorrupted("open: \(msg)")
@@ -213,7 +234,7 @@ struct VaultAccess {
         let items: [EncryptedItem]
         do {
             items = try readCredentials()
-        } catch DatabaseError.notFound(let msg) {
+        } catch DatabaseError.notFound {
             throw VaultAccessError.databaseNotFound
         } catch {
             throw VaultAccessError.databaseCorrupted(error.localizedDescription)

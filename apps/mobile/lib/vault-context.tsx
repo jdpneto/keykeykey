@@ -46,6 +46,7 @@ import {
   deletePinAttempts,
   setQuickUnlockPromptShown,
   isQuickUnlockPromptShown,
+  migrateKeychainAccessibility,
 } from './storage';
 import { createMobileBiometricAdapter } from './biometric-adapter';
 import { dekFingerprint } from './dek-fingerprint';
@@ -250,6 +251,9 @@ export function VaultProvider({ children }: { children: React.ReactNode }) {
     const bioAvail = await biometricAdapter.current.isAvailable();
     setBiometricAvailable(bioAvail);
     setBiometricEnabled(await isBiometricEnabled());
+    // iOS: rewrite PIN keychain items older builds stored as migratable
+    // (backup-able) as device-only. One-shot, never throws.
+    await migrateKeychainAccessibility();
     const pinDataRaw = await loadPinDataStorage();
     setPinConfigured(pinDataRaw !== null);
     const promptShown = await isQuickUnlockPromptShown();

@@ -29,16 +29,18 @@ jest.mock('../../modules/app-group-path', () => ({
 }));
 
 // --- Mock expo-secure-store ---
-// Keychain items are bucketed by access group. Without `accessGroup`,
-// writes hit the implicit app-private bucket ('' below); with it set to
-// 'com.keykeykey.shared', writes hit the shared-appex bucket. `saveShared`
-// writes to the shared bucket and cleans up the legacy app-private bucket —
-// a flat key → value mock can't model that and silently wipes values.
+// Keychain items are bucketed by access group: '' for writes without
+// `accessGroup`, the team-prefixed shared group otherwise. `saveShared`
+// writes to the shared bucket and mirrors into the '' bucket, so a flat
+// key → value mock can't model it. (Simplified: on a paid-team build the
+// shared group is the default group, so the real "mirror" is the same item
+// or a legacy bundle-ID-group copy; see storage.ts `saveShared`.)
 const secureStoreData: Record<string, string> = {};
 const bucketKey = (key: string, options?: { accessGroup?: string }) =>
   `${options?.accessGroup ?? ''}::${key}`;
 
 jest.mock('expo-secure-store', () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
   setItemAsync: jest.fn(async (key: string, value: string, options?: { accessGroup?: string }) => {
     secureStoreData[bucketKey(key, options)] = value;
   }),
@@ -152,7 +154,10 @@ describe('storage — SecureStore helpers', () => {
     expect(await isBiometricEnabled()).toBe(false);
 
     await setBiometricEnabledFlag(true);
-    expect(SecureStore.setItemAsync).toHaveBeenCalledWith('biometric_enabled', 'true');
+    // Device-only, like the biometric DEK it mirrors (audit L3).
+    expect(SecureStore.setItemAsync).toHaveBeenCalledWith('biometric_enabled', 'true', {
+      keychainAccessible: 'WHEN_UNLOCKED_THIS_DEVICE_ONLY',
+    });
     // The flag itself is non-sensitive and must NOT be biometric-gated,
     // otherwise the app would prompt for biometrics just to check existence.
     expect(SecureStore.setItemAsync).not.toHaveBeenCalledWith(
