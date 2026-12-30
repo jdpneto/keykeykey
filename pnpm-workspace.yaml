@@ -63,14 +63,13 @@ overrides:
   'js-yaml@>=3.0.0 <3.15.3': '^3.15.3'
   # - terser: GHSA-6jpm-p5cq-9q44 (input sourcesContent leaks into output map).
   'terser@>=5.0.0 <5.51.3': '^5.51.3'
-  # - glob: GHSA-3g3m-2fjr-6pw4 (abort ignored) has no fix below 13.0.7 and
-  #   GHSA-qxr8-q827-836c (unbounded ignore-pattern brace expansion) none
-  #   below 14.0.6, so the 10.x (@bacons/apple-targets, test-exclude) and
-  #   13.x (jest 30, @expo/*) consumers move to 14. They only call
-  #   glob/globSync/sync/globStream, which 14 keeps (15 drops globStream).
-  #   14.0.9 also fixes GHSA-hp5p-9wvv-f553 and GHSA-c2rc-mfgr-7g6v (absolute
-  #   ignore patterns bypassed).
-  'glob@>=9.0.0 <14.0.9': '^14.0.9'
+  # - glob: GHSA-ph72-6qx5-m2gq (unescaped ignore pattern) has no fix below
+  #   15.0.5; 15 also covers GHSA-3g3m-2fjr-6pw4, GHSA-qxr8-q827-836c,
+  #   GHSA-hp5p-9wvv-f553 and GHSA-c2rc-mfgr-7g6v. So the 10.x
+  #   (@bacons/apple-targets, test-exclude 7) and 13.x (jest 30) consumers
+  #   move to 15. They only call glob/globSync/glob.sync, which 15 keeps (it
+  #   drops the stream APIs).
+  'glob@>=9.0.0 <15.0.5': '^15.0.5'
   # - minimatch: GHSA-g3hv-75wg-m249 (globparts amplification) and
   #   GHSA-c859-jr93-m5j4 (escape() bypass) have no fix below 11.0.8. The 9.x
   #   and 10.x consumers (eslint 10, @eslint/config-array, typescript-estree,
