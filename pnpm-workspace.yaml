@@ -53,9 +53,14 @@ overrides:
   #   GHSA-7v6x-962f-pq9p, GHSA-wh4r-fjr5-fj52, chain-verification DoS
   #   GHSA-6jp5-wpxx-g65c, ...). Admitted early below.
   'node-forge@<1.5.0': '1.5.0'
-  # - ws: GHSA-37g9-w4hg-h9qr (pong-flood memory exhaustion), per major.
-  'ws@>=7.0.0 <7.5.14': '^7.5.14'
-  'ws@>=8.0.0 <8.23.0': '^8.23.0'
+  # - ws: GHSA-37g9-w4hg-h9qr (pong-flood memory exhaustion),
+  #   GHSA-rx28-c24h-x234 (retained backing buffers) and GHSA-w7p6-25gg-jppr
+  #   (uncaught TypeError on crafted frames), per major.
+  'ws@>=7.0.0 <7.5.15': '^7.5.15'
+  'ws@>=8.0.0 <8.23.2': '^8.23.2'
+  # - js-yaml: GHSA-2xrw-5p2q-h55j (resource exhaustion). 3.x only, via
+  #   babel-plugin-istanbul's @istanbuljs/load-nyc-config (mobile Jest).
+  'js-yaml@>=3.0.0 <3.15.3': '^3.15.3'
   # - terser: GHSA-6jpm-p5cq-9q44 (input sourcesContent leaks into output map).
   'terser@>=5.0.0 <5.51.3': '^5.51.3'
   # - glob: GHSA-3g3m-2fjr-6pw4 (abort ignored) has no fix below 13.0.7 and
@@ -63,7 +68,9 @@ overrides:
   #   below 14.0.6, so the 10.x (@bacons/apple-targets, test-exclude) and
   #   13.x (jest 30, @expo/*) consumers move to 14. They only call
   #   glob/globSync/sync/globStream, which 14 keeps (15 drops globStream).
-  'glob@>=9.0.0 <14.0.6': '^14.0.6'
+  #   14.0.9 also fixes GHSA-hp5p-9wvv-f553 and GHSA-c2rc-mfgr-7g6v (absolute
+  #   ignore patterns bypassed).
+  'glob@>=9.0.0 <14.0.9': '^14.0.9'
   # - minimatch: GHSA-g3hv-75wg-m249 (globparts amplification) and
   #   GHSA-c859-jr93-m5j4 (escape() bypass) have no fix below 11.0.8. The 9.x
   #   and 10.x consumers (eslint 10, @eslint/config-array, typescript-estree,
