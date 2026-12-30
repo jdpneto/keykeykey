@@ -100,7 +100,7 @@ function withAutofillService(config) {
       }
       mod.modResults.contents = mod.modResults.contents.replace(
         /dependencies\s*\{/,
-        `dependencies {\n    implementation 'com.goterl:lazysodium-android:5.2.0:@aar'\n    implementation 'net.java.dev.jna:jna:5.19.1@aar'\n    implementation 'androidx.biometric:biometric:1.1.0'`,
+        `dependencies {\n    implementation 'com.goterl:lazysodium-android:5.2.0:@aar'\n    implementation 'net.java.dev.jna:jna:5.19.1@aar'\n    implementation 'androidx.biometric:biometric:1.4.0'`,
       );
     }
     return mod;

@@ -1,7 +1,7 @@
 # Active ignores — each must name the advisory, a dated ignoreUntil and a reason.
 # Re-check on or before the ignoreUntil date and drop as soon as the vulnerable
-# version leaves the lockfile. The active ones (below the history) all come from
-# the desktop Cargo.lock, which CI scans since 2026-12-03 (PQC audit M3).
+# version leaves the lockfile. CI scans pnpm-lock.yaml, the desktop Cargo.lock
+# (since 2026-12-03, PQC audit M3) and e2e/package-lock.json (since 2026-12-30).
 # Past ignores (turbo GHSA-3qcw-2rhx-2726 / GHSA-hcf7-66rw-9f5r) were removed
 # 2026-06-10 when turbo 2.9.17 became installable. decode-uri-component
 # GHSA-vcc3-ghjq-m6fr (and its local patch) were dropped with Expo SDK 58, whose
@@ -10,30 +10,61 @@
 # dropped 2026-12-03 when the 'node-forge@<1.4.4' override moved it to 1.4.4.
 # zod GHSA-mrhx-c7xc-m3w5 (zod 3.25.76 via @expo/cli) was dropped 2026-12-03 with
 # the Expo SDK 58.0.26 patch alignment: @expo/cli 58.1.21 no longer depends on zod.
+# glib GHSA-wrw7-89jp-8q8g (RUSTSEC-2024-0429) and proc-macro-error
+# RUSTSEC-2024-0370 were dropped 2026-12-30 with Tauri 2.13 (gtk-rs 0.22 /
+# glib 0.22 stack); chrono RUSTSEC-2026-0543 left the Cargo.lock in the same
+# update.
 
-# --- apps/desktop/src-tauri/Cargo.lock -------------------------------------
-# glib 0.18 / proc-macro-error 1.0 come from Tauri's Linux GTK stack (gtk-rs
-# 0.18 via wry/muda/tao). Moving to glib >= 0.20 is blocked on Tauri 2.13,
-# which is still inside the release-age window and which
-# tauri-plugin-mcp-bridge (pinned ~2.12) does not accept yet. Linux-only, and
-# the unsound glib API (VariantStrIter) is never called by our code or Tauri's
-# code paths we use. Drop when Tauri 2.13+ lands.
-# RUSTSEC-2024-0429 is the same advisory: osv-scanner groups the aliases under
-# the GHSA id, so this one entry filters both (a separate RUSTSEC-2024-0429
-# entry is reported as an "unused ignore").
-[[IgnoredVulns]]
-id = "GHSA-wrw7-89jp-8q8g"
-ignoreUntil = 2027-01-15
-reason = "glib 0.18.5 VariantStrIter unsoundness (RUSTSEC-2024-0429): Linux-only, API never called; glib >= 0.20 blocked on Tauri 2.13 (+ mcp-bridge pin ~2.12)."
+# --- pnpm-lock.yaml: patched in place ---------------------------------------
+# domutils 3.2.2 and css-what 6.2.2 are only reachable through cheerio 1.2.0
+# (latest) in web-ext's addons-linter. Their fixes exist only in domutils
+# 4.1 / css-what 8.1, which cheerio-select 2.1.0 / css-select 5 cannot load,
+# so patches/domutils@3.2.2.patch and patches/css-what@6.2.2.patch backport
+# the upstream fix commits (see pnpm-workspace.yaml). osv-scanner matches by
+# version and can't see a patch, hence these ignores. Re-check on the date and
+# drop them together with the patches when cheerio moves to the new majors.
 
 [[IgnoredVulns]]
-id = "RUSTSEC-2024-0370"
-ignoreUntil = 2027-01-15
-reason = "proc-macro-error 1.0.4 is unmaintained (informational), build-time only via glib-macros 0.18; goes away with the glib bump blocked on Tauri 2.13."
+id = "GHSA-42h4-gpjh-8xhf"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (removeSubsets() CPU): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
 
-# chrono is a weak-optional entry in the lockfile that is never compiled
-# (`cargo tree -i chrono --target all` prints nothing).
 [[IgnoredVulns]]
-id = "RUSTSEC-2026-0543"
-ignoreUntil = 2027-01-15
-reason = "chrono 0.4.45: weak-optional Cargo.lock entry, never compiled into the desktop app."
+id = "GHSA-5pwf-qwq7-cwxj"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (findOne/existsOne/getElementById stack overflow): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-67qx-9g9r-35qr"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (getFeed() nested items): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-f3vc-4w2g-4762"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (text extraction stack overflow): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-pvqx-4ghw-x6gp"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (compareDocumentPosition quadratic): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-qx47-vpjg-465w"
+ignoreUntil = 2027-03-31
+reason = "domutils 3.2.2 (find()/findAll() quadratic): fix backported by patches/domutils@3.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-2xp8-p559-r942"
+ignoreUntil = 2027-03-31
+reason = "css-what 6.2.2 (nested selector parse stack overflow): fix backported by patches/css-what@6.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-4x64-245j-54h4"
+ignoreUntil = 2027-03-31
+reason = "css-what 6.2.2 (structural delimiters in names): fix backported by patches/css-what@6.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."
+
+[[IgnoredVulns]]
+id = "GHSA-9j36-46c5-8qff"
+ignoreUntil = 2027-03-31
+reason = "css-what 6.2.2 (nested selector stringify stack overflow): fix backported by patches/css-what@6.2.2.patch; only via cheerio 1.2.0 in web-ext (dev tool)."

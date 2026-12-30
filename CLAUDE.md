@@ -84,7 +84,7 @@ cd apps/desktop && npx tauri dev
 
 ## Monorepo Structure
 
-- **pnpm** (12) workspaces with **Turbo** for task orchestration. All pnpm settings (overrides, patches, `allowBuilds`, hoisting, supply-chain policy) live in `pnpm-workspace.yaml` — since pnpm 11, `.npmrc` is auth/registry only and unknown workspace keys fail the install. New dependencies must be ≥ 7 days old (`minimumReleaseAge`) and must not downgrade publish trust (`trustPolicy`); pnpm 12 also re-checks existing lockfile entries against these policies
+- **pnpm** (12) workspaces with **Turbo** for task orchestration. All pnpm settings (overrides, patches, `allowBuilds` / `permissions`, hoisting, supply-chain policy) live in `pnpm-workspace.yaml` — since pnpm 11, `.npmrc` is auth/registry only and unknown workspace keys fail the install. New dependencies must be ≥ 7 days old (`minimumReleaseAge`) and must not downgrade publish trust (`trustPolicy`); pnpm 12 also re-checks existing lockfile entries against these policies
 - Workspace protocol: `workspace:*` for internal deps
 - Module system: ESM throughout (`"type": "module"`)
 
@@ -130,7 +130,7 @@ Master Password → Argon2id → KEK → encrypts DEK → DEK encrypts vault ite
 - Core crypto modules require **100% statement/line coverage, 90% branch, 100% function** coverage
 - Core uses property-based testing with `fast-check` for crypto operations
 - Mobile tests use Jest with `jest-expo` preset and `moduleNameMapper` for workspace imports
-- CI runs 12 parallel jobs plus the `build` gate, including SAST (Semgrep), secret scanning (gitleaks), osv-scanner (pnpm + desktop `Cargo.lock`), license compliance, crypto benchmarks, and `test-desktop-rust` (cargo fmt/clippy/test incl. the Argon2id KAT + a release `custom-protocol` build on macOS, Linux and Windows)
+- CI runs 12 parallel jobs plus the `build` gate, including SAST (Semgrep), secret scanning (gitleaks), osv-scanner (pnpm, e2e npm + desktop `Cargo.lock`), license compliance, crypto benchmarks, and `test-desktop-rust` (cargo fmt/clippy/test incl. the Argon2id KAT + a release `custom-protocol` build on macOS, Linux and Windows)
 
 ### Automated UI Testing (Tauri MCP / Desktop)
 
