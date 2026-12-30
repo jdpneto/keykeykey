@@ -84,7 +84,7 @@ cd apps/desktop && npx tauri dev
 
 ## Monorepo Structure
 
-- **pnpm** (12) workspaces with **Turbo** for task orchestration. All pnpm settings (overrides, patches, `allowBuilds`, hoisting, supply-chain policy) live in `pnpm-workspace.yaml` — since pnpm 11, `.npmrc` is auth/registry only and unknown workspace keys fail the install. New dependencies must be ≥ 7 days old (`minimumReleaseAge`) and must not downgrade publish trust (`trustPolicy`); pnpm 12 also re-checks existing lockfile entries against these policies
+- **pnpm** (12) workspaces with **Turbo** for task orchestration. All pnpm settings (overrides, patches, `allowBuilds` / `permissions`, hoisting, supply-chain policy) live in `pnpm-workspace.yaml` — since pnpm 11, `.npmrc` is auth/registry only and unknown workspace keys fail the install. New dependencies must be ≥ 7 days old (`minimumReleaseAge`) and must not downgrade publish trust (`trustPolicy`); pnpm 12 also re-checks existing lockfile entries against these policies
 - Workspace protocol: `workspace:*` for internal deps
 - Module system: ESM throughout (`"type": "module"`)
 
