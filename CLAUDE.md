@@ -130,7 +130,7 @@ Master Password → Argon2id → KEK → encrypts DEK → DEK encrypts vault ite
 - Core crypto modules require **100% statement/line coverage, 90% branch, 100% function** coverage
 - Core uses property-based testing with `fast-check` for crypto operations
 - Mobile tests use Jest with `jest-expo` preset and `moduleNameMapper` for workspace imports
-- CI runs 12 parallel jobs plus the `build` gate, including SAST (Semgrep), secret scanning (gitleaks), osv-scanner (pnpm + desktop `Cargo.lock`), license compliance, crypto benchmarks, and `test-desktop-rust` (cargo fmt/clippy/test incl. the Argon2id KAT + a release `custom-protocol` build on macOS, Linux and Windows)
+- CI runs 12 parallel jobs plus the `build` gate, including SAST (Semgrep), secret scanning (gitleaks), osv-scanner (pnpm, e2e npm + desktop `Cargo.lock`), license compliance, crypto benchmarks, and `test-desktop-rust` (cargo fmt/clippy/test incl. the Argon2id KAT + a release `custom-protocol` build on macOS, Linux and Windows)
 
 ### Automated UI Testing (Tauri MCP / Desktop)
 

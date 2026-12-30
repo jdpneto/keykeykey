@@ -111,6 +111,7 @@ jobs:
             --config=./osv-scanner.toml
             --lockfile=./pnpm-lock.yaml
             --lockfile=./apps/desktop/src-tauri/Cargo.lock
+            --lockfile=./e2e/package-lock.json
 
       - name: License compliance check
         # Fail if any production dependency can only be used under a copyleft

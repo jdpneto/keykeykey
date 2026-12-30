@@ -1,0 +1,1049 @@
+diff --git a/lib/esm/feeds.js b/lib/esm/feeds.js
+index df0210a..4801e83 100644
+--- a/lib/esm/feeds.js
++++ b/lib/esm/feeds.js
+@@ -1,3 +1,4 @@
++import { hasChildren, isTag } from "domhandler";
+ import { textContent } from "./stringify.js";
+ import { getElementsByTagName } from "./legacy.js";
+ /**
+@@ -9,24 +10,50 @@ import { getElementsByTagName } from "./legacy.js";
+  */
+ export function getFeed(doc) {
+     const feedRoot = getOneElement(isValidFeed, doc);
+-    return !feedRoot
+-        ? null
+-        : feedRoot.name === "feed"
+-            ? getAtomFeed(feedRoot)
+-            : getRssFeed(feedRoot);
++    if (!feedRoot)
++        return null;
++    const isAtom = feedRoot.name === "feed";
++    const itemName = isAtom ? "entry" : "item";
++    /*
++     * Items are the outermost item elements below the root, in document order.
++     * An item nested in another item is part of the outer one, so no element
++     * is read for more than one item.
++     */
++    const items = [];
++    // One child list and position per open level, searched depth-first.
++    const lists = [feedRoot.children];
++    const indices = [0];
++    while (lists.length > 0) {
++        const top = lists.length - 1;
++        if (indices[top] >= lists[top].length) {
++            lists.pop();
++            indices.pop();
++            continue;
++        }
++        const node = lists[top][indices[top]++];
++        if (isTag(node) && node.name === itemName) {
++            items.push(node);
++        }
++        else if (hasChildren(node)) {
++            lists.push(node.children);
++            indices.push(0);
++        }
++    }
++    return isAtom ? getAtomFeed(feedRoot, items) : getRssFeed(feedRoot, items);
+ }
+ /**
+  * Parse an Atom feed.
+  *
+  * @param feedRoot The root of the feed.
++ * @param items The entries of the feed.
+  * @returns The parsed feed.
+  */
+-function getAtomFeed(feedRoot) {
++function getAtomFeed(feedRoot, items) {
+     var _a;
+     const childs = feedRoot.children;
+     const feed = {
+         type: "atom",
+-        items: getElementsByTagName("entry", childs).map((item) => {
++        items: items.map((item) => {
+             var _a;
+             const { children } = item;
+             const entry = { media: getMediaElements(children) };
+@@ -65,15 +92,16 @@ function getAtomFeed(feedRoot) {
+  * Parse a RSS feed.
+  *
+  * @param feedRoot The root of the feed.
++ * @param items The items of the feed.
+  * @returns The parsed feed.
+  */
+-function getRssFeed(feedRoot) {
++function getRssFeed(feedRoot, items) {
+     var _a, _b;
+     const childs = (_b = (_a = getOneElement("channel", feedRoot.children)) === null || _a === void 0 ? void 0 : _a.children) !== null && _b !== void 0 ? _b : [];
+     const feed = {
+         type: feedRoot.name.substr(0, 3),
+         id: "",
+-        items: getElementsByTagName("item", feedRoot.children).map((item) => {
++        items: items.map((item) => {
+             const { children } = item;
+             const entry = { media: getMediaElements(children) };
+             addConditionally(entry, "id", "guid", children);
+diff --git a/lib/esm/helpers.js b/lib/esm/helpers.js
+index f3a90d9..d5fbc41 100644
+--- a/lib/esm/helpers.js
++++ b/lib/esm/helpers.js
+@@ -8,29 +8,55 @@ import { hasChildren } from "domhandler";
+  * @returns Remaining nodes that aren't contained by other nodes.
+  */
+ export function removeSubsets(nodes) {
+-    let idx = nodes.length;
++    const { length } = nodes;
+     /*
+-     * Check if each node (or one of its ancestors) is already contained in the
+-     * array.
++     * Membership is only ever tested against the nodes that were passed in, so
++     * collect them up front: each ancestor check is then a set lookup instead
++     * of a scan of the whole array. Each slot is read once and kept.
+      */
+-    while (--idx >= 0) {
++    const members = new Set();
++    const slots = [];
++    for (let idx = 0; idx < length; idx++) {
+         const node = nodes[idx];
+-        /*
+-         * Remove the node if it is not unique.
+-         * We are going through the array from the end, so we only
+-         * have to check nodes that preceed the node under consideration in the array.
+-         */
+-        if (idx > 0 && nodes.lastIndexOf(node, idx - 1) >= 0) {
+-            nodes.splice(idx, 1);
+-            continue;
++        slots.push(node);
++        members.add(node);
++    }
++    // A second set is only needed to drop repeats, keeping the first occurrence.
++    const seen = members.size === length ? null : new Set();
++    // Ancestors already walked, and whether they are inside a member.
++    const known = new Map();
++    let kept = 0;
++    for (let idx = 0; idx < length; idx++) {
++        const node = slots[idx];
++        if (seen !== null) {
++            if (seen.has(node))
++                continue;
++            seen.add(node);
+         }
+-        for (let ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
+-            if (nodes.includes(ancestor)) {
+-                nodes.splice(idx, 1);
+-                break;
+-            }
++        let ancestor = node.parent;
++        while (ancestor && !members.has(ancestor) && !known.has(ancestor)) {
++            ancestor = ancestor.parent;
+         }
++        const contained = ancestor
++            ? members.has(ancestor) || known.get(ancestor) === true
++            : false;
++        // Remember the walk, so chains shared by many members are visited once.
++        for (let walked = node.parent; walked && walked !== ancestor; walked = walked.parent) {
++            known.set(walked, contained);
++        }
++        if (contained)
++            continue;
++        /*
++         * Compact the survivors in place, as the splices did. Only write when
++         * the value actually moves, so that an array needing no changes is
++         * never written to.
++         */
++        if (kept !== idx)
++            nodes[kept] = node;
++        kept++;
+     }
++    if (kept !== length)
++        nodes.length = kept;
+     return nodes;
+ }
+ /**
+@@ -79,27 +105,31 @@ export function compareDocumentPosition(nodeA, nodeB) {
+     }
+     let current = hasChildren(nodeA) ? nodeA : nodeA.parent;
+     while (current) {
+-        aParents.unshift(current);
++        aParents.push(current);
+         current = current.parent;
+     }
+     current = hasChildren(nodeB) ? nodeB : nodeB.parent;
+     while (current) {
+-        bParents.unshift(current);
++        bParents.push(current);
+         current = current.parent;
+     }
+-    const maxIdx = Math.min(aParents.length, bParents.length);
+-    let idx = 0;
+-    while (idx < maxIdx && aParents[idx] === bParents[idx]) {
+-        idx++;
++    // The chains run leaf to root; compare them from the root end.
++    let aIdx = aParents.length - 1;
++    let bIdx = bParents.length - 1;
++    while (aIdx >= 0 && bIdx >= 0 && aParents[aIdx] === bParents[bIdx]) {
++        aIdx--;
++        bIdx--;
+     }
+-    if (idx === 0) {
++    if (aIdx === aParents.length - 1) {
+         return DocumentPosition.DISCONNECTED;
+     }
+-    const sharedParent = aParents[idx - 1];
++    const sharedParent = aParents[aIdx + 1];
+     const siblings = sharedParent.children;
+-    const aSibling = aParents[idx];
+-    const bSibling = bParents[idx];
+-    if (siblings.indexOf(aSibling) > siblings.indexOf(bSibling)) {
++    // As before, a chain that ends at the shared parent has no sibling (`undefined`).
++    const aSibling = aIdx >= 0 ? aParents[aIdx] : undefined;
++    const bSibling = bIdx >= 0 ? bParents[bIdx] : undefined;
++    if (siblings.indexOf(aSibling) >
++        siblings.indexOf(bSibling)) {
+         if (sharedParent === nodeB) {
+             return DocumentPosition.FOLLOWING | DocumentPosition.CONTAINED_BY;
+         }
+@@ -120,7 +150,24 @@ export function compareDocumentPosition(nodeA, nodeB) {
+  * @returns Collection of unique nodes, sorted in document order.
+  */
+ export function uniqueSort(nodes) {
+-    nodes = nodes.filter((node, i, arr) => !arr.includes(node, i + 1));
++    /*
++     * Keep the LAST occurrence of each node, as `arr.includes(node, i + 1)`
++     * did, and skip holes in a sparse array, as `filter` did. Walking
++     * backwards and reversing makes the dedupe linear instead of quadratic.
++     */
++    const seen = new Set();
++    const unique = [];
++    for (let idx = nodes.length - 1; idx >= 0; idx--) {
++        if (!(idx in nodes))
++            continue;
++        const node = nodes[idx];
++        if (!seen.has(node)) {
++            seen.add(node);
++            unique.push(node);
++        }
++    }
++    unique.reverse();
++    nodes = unique;
+     nodes.sort((a, b) => {
+         const relative = compareDocumentPosition(a, b);
+         if (relative & DocumentPosition.PRECEDING) {
+diff --git a/lib/esm/querying.js b/lib/esm/querying.js
+index 06c0df2..3e5f49f 100644
+--- a/lib/esm/querying.js
++++ b/lib/esm/querying.js
+@@ -29,19 +29,20 @@ export function find(test, nodes, recurse, limit) {
+     /** Stack of the indices within the arrays. */
+     const indexStack = [0];
+     for (;;) {
++        const top = nodeStack.length - 1;
+         // First, check if the current array has any more elements to look at.
+-        if (indexStack[0] >= nodeStack[0].length) {
++        if (indexStack[top] >= nodeStack[top].length) {
+             // If we have no more arrays to look at, we are done.
+             if (indexStack.length === 1) {
+                 return result;
+             }
+             // Otherwise, remove the current array from the stack.
+-            nodeStack.shift();
+-            indexStack.shift();
++            nodeStack.pop();
++            indexStack.pop();
+             // Loop back to the start to continue with the next array.
+             continue;
+         }
+-        const elem = nodeStack[0][indexStack[0]++];
++        const elem = nodeStack[top][indexStack[top]++];
+         if (test(elem)) {
+             result.push(elem);
+             if (--limit <= 0)
+@@ -52,8 +53,8 @@ export function find(test, nodes, recurse, limit) {
+              * Add the children to the stack. We are depth-first, so this is
+              * the next array we look at.
+              */
+-            indexStack.unshift(0);
+-            nodeStack.unshift(elem.children);
++            indexStack.push(0);
++            nodeStack.push(elem.children);
+         }
+     }
+ }
+@@ -85,8 +86,64 @@ export function findOne(test, nodes, recurse = true) {
+         if (isTag(node) && test(node)) {
+             return node;
+         }
+-        if (recurse && hasChildren(node) && node.children.length > 0) {
+-            const found = findOne(test, node.children, true);
++        if (!(recurse && hasChildren(node)))
++            continue;
++        const { children } = node;
++        if (children.length > 0) {
++            const found = findOneNested(test, children, 1);
++            if (found)
++                return found;
++        }
++    }
++    return null;
++}
++/**
++ * `findOne` that recurses for the first levels of nesting only, then
++ * continues with an explicit stack, so deeply nested documents cannot
++ * overflow the call stack.
++ *
++ * @param test Function to test nodes on.
++ * @param nodes Array of nodes to search.
++ * @param depth Number of levels above `nodes` that were searched recursively.
++ * @returns The first node that passes `test`.
++ */
++function findOneNested(test, nodes, depth) {
++    if (depth > 256) {
++        /** Stack of the arrays we are looking at, innermost last. */
++        const nodeStack = [nodes];
++        /** Stack of the indices within the arrays. */
++        const indexStack = [0];
++        while (nodeStack.length > 0) {
++            const top = nodeStack.length - 1;
++            if (indexStack[top] >= nodeStack[top].length) {
++                nodeStack.pop();
++                indexStack.pop();
++                continue;
++            }
++            const node = nodeStack[top][indexStack[top]++];
++            if (isTag(node) && test(node)) {
++                return node;
++            }
++            if (!hasChildren(node))
++                continue;
++            const { children } = node;
++            if (children.length > 0) {
++                nodeStack.push(children);
++                indexStack.push(0);
++            }
++        }
++        return null;
++    }
++    for (let i = 0; i < nodes.length; i++) {
++        const node = nodes[i];
++        if (isTag(node) && test(node)) {
++            return node;
++        }
++        if (!hasChildren(node))
++            continue;
++        const { children } = node;
++        if (children.length > 0) {
++            const found = findOneNested(test, children, depth + 1);
+             if (found)
+                 return found;
+         }
+@@ -102,8 +159,7 @@ export function findOne(test, nodes, recurse = true) {
+  * @returns Whether a tree of nodes contains at least one node passing the test.
+  */
+ export function existsOne(test, nodes) {
+-    return (Array.isArray(nodes) ? nodes : [nodes]).some((node) => (isTag(node) && test(node)) ||
+-        (hasChildren(node) && existsOne(test, node.children)));
++    return findOne(test, nodes) !== null;
+ }
+ /**
+  * Search an array of nodes and their children for elements passing a test function.
+@@ -120,22 +176,23 @@ export function findAll(test, nodes) {
+     const nodeStack = [Array.isArray(nodes) ? nodes : [nodes]];
+     const indexStack = [0];
+     for (;;) {
+-        if (indexStack[0] >= nodeStack[0].length) {
++        const top = nodeStack.length - 1;
++        if (indexStack[top] >= nodeStack[top].length) {
+             if (nodeStack.length === 1) {
+                 return result;
+             }
+             // Otherwise, remove the current array from the stack.
+-            nodeStack.shift();
+-            indexStack.shift();
++            nodeStack.pop();
++            indexStack.pop();
+             // Loop back to the start to continue with the next array.
+             continue;
+         }
+-        const elem = nodeStack[0][indexStack[0]++];
++        const elem = nodeStack[top][indexStack[top]++];
+         if (isTag(elem) && test(elem))
+             result.push(elem);
+         if (hasChildren(elem) && elem.children.length > 0) {
+-            indexStack.unshift(0);
+-            nodeStack.unshift(elem.children);
++            indexStack.push(0);
++            nodeStack.push(elem.children);
+         }
+     }
+ }
+diff --git a/lib/esm/stringify.js b/lib/esm/stringify.js
+index 8fa4602..fd6c97f 100644
+--- a/lib/esm/stringify.js
++++ b/lib/esm/stringify.js
+@@ -32,15 +32,7 @@ export function getInnerHTML(node, options) {
+  * @returns `node`'s inner text.
+  */
+ export function getText(node) {
+-    if (Array.isArray(node))
+-        return node.map(getText).join("");
+-    if (isTag(node))
+-        return node.name === "br" ? "\n" : getText(node.children);
+-    if (isCDATA(node))
+-        return getText(node.children);
+-    if (isText(node))
+-        return node.data;
+-    return "";
++    return collectText(node, "getText");
+ }
+ /**
+  * Get a node's text content. Ignores comments.
+@@ -51,14 +43,7 @@ export function getText(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent}
+  */
+ export function textContent(node) {
+-    if (Array.isArray(node))
+-        return node.map(textContent).join("");
+-    if (hasChildren(node) && !isComment(node)) {
+-        return textContent(node.children);
+-    }
+-    if (isText(node))
+-        return node.data;
+-    return "";
++    return collectText(node, "textContent");
+ }
+ /**
+  * Get a node's inner text, ignoring `<script>` and `<style>` tags. Ignores comments.
+@@ -69,10 +54,84 @@ export function textContent(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/innerText}
+  */
+ export function innerText(node) {
+-    if (Array.isArray(node))
+-        return node.map(innerText).join("");
+-    if (hasChildren(node) && (node.type === ElementType.Tag || isCDATA(node))) {
+-        return innerText(node.children);
++    return collectText(node, "innerText");
++}
++/**
++ * Concatenates the text of `node` and its descendants, using an explicit
++ * stack so that deeply nested documents cannot overflow the call stack.
++ *
++ * As with `Array#map`, holes in sparse arrays are skipped and nodes appended
++ * to a list while it is read are left out.
++ *
++ * @param node Node or nodes to read.
++ * @param rule The text function whose rules apply to each node.
++ * @returns The text of `node`.
++ */
++function collectText(node, rule) {
++    let nodes = Array.isArray(node) ? node : readNode(node, rule);
++    if (typeof nodes === "string")
++        return nodes;
++    let end = nodes.length;
++    if (end === 0)
++        return "";
++    let text = "";
++    const parents = [];
++    const indices = [];
++    // Each list is read up to the length it had when the walk entered it.
++    const ends = [];
++    let depth = 0;
++    let index = 0;
++    for (;;) {
++        if (index >= end) {
++            if (depth === 0)
++                return text;
++            nodes = parents[--depth];
++            index = indices[depth];
++            end = ends[depth];
++            continue;
++        }
++        // Skip holes, as `Array#map` did.
++        if (!(index in nodes)) {
++            index++;
++            continue;
++        }
++        const current = nodes[index++];
++        const result = readNode(current, rule);
++        if (typeof result === "string") {
++            text += result;
++        }
++        else if (result.length > 0) {
++            // Only come back to this list if it has more nodes to read.
++            if (index < end) {
++                parents[depth] = nodes;
++                indices[depth] = index;
++                ends[depth++] = end;
++            }
++            nodes = result;
++            end = nodes.length;
++            index = 0;
++        }
++    }
++}
++/**
++ * @param node Node to read.
++ * @param rule The text function whose rules apply.
++ * @returns The text of `node` itself, or the children its text is made of.
++ */
++function readNode(node, rule) {
++    if (rule === "getText") {
++        if (isTag(node))
++            return node.name === "br" ? "\n" : node.children;
++        if (isCDATA(node))
++            return node.children;
++    }
++    else if (rule === "textContent") {
++        if (hasChildren(node) && !isComment(node))
++            return node.children;
++    }
++    else if (hasChildren(node) &&
++        (node.type === ElementType.Tag || isCDATA(node))) {
++        return node.children;
+     }
+     if (isText(node))
+         return node.data;
+diff --git a/lib/esm/traversal.js b/lib/esm/traversal.js
+index ea85db4..bd82ca9 100644
+--- a/lib/esm/traversal.js
++++ b/lib/esm/traversal.js
+@@ -37,9 +37,11 @@ export function getSiblings(elem) {
+     const siblings = [elem];
+     let { prev, next } = elem;
+     while (prev != null) {
+-        siblings.unshift(prev);
++        siblings.push(prev);
+         ({ prev } = prev);
+     }
++    if (siblings.length > 1)
++        siblings.reverse();
+     while (next != null) {
+         siblings.push(next);
+         ({ next } = next);
+diff --git a/lib/feeds.js b/lib/feeds.js
+index 62867ec..3c744ec 100644
+--- a/lib/feeds.js
++++ b/lib/feeds.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.getFeed = getFeed;
++var domhandler_1 = require("domhandler");
+ var stringify_js_1 = require("./stringify.js");
+ var legacy_js_1 = require("./legacy.js");
+ /**
+@@ -12,24 +13,50 @@ var legacy_js_1 = require("./legacy.js");
+  */
+ function getFeed(doc) {
+     var feedRoot = getOneElement(isValidFeed, doc);
+-    return !feedRoot
+-        ? null
+-        : feedRoot.name === "feed"
+-            ? getAtomFeed(feedRoot)
+-            : getRssFeed(feedRoot);
++    if (!feedRoot)
++        return null;
++    var isAtom = feedRoot.name === "feed";
++    var itemName = isAtom ? "entry" : "item";
++    /*
++     * Items are the outermost item elements below the root, in document order.
++     * An item nested in another item is part of the outer one, so no element
++     * is read for more than one item.
++     */
++    var items = [];
++    // One child list and position per open level, searched depth-first.
++    var lists = [feedRoot.children];
++    var indices = [0];
++    while (lists.length > 0) {
++        var top = lists.length - 1;
++        if (indices[top] >= lists[top].length) {
++            lists.pop();
++            indices.pop();
++            continue;
++        }
++        var node = lists[top][indices[top]++];
++        if ((0, domhandler_1.isTag)(node) && node.name === itemName) {
++            items.push(node);
++        }
++        else if ((0, domhandler_1.hasChildren)(node)) {
++            lists.push(node.children);
++            indices.push(0);
++        }
++    }
++    return isAtom ? getAtomFeed(feedRoot, items) : getRssFeed(feedRoot, items);
+ }
+ /**
+  * Parse an Atom feed.
+  *
+  * @param feedRoot The root of the feed.
++ * @param items The entries of the feed.
+  * @returns The parsed feed.
+  */
+-function getAtomFeed(feedRoot) {
++function getAtomFeed(feedRoot, items) {
+     var _a;
+     var childs = feedRoot.children;
+     var feed = {
+         type: "atom",
+-        items: (0, legacy_js_1.getElementsByTagName)("entry", childs).map(function (item) {
++        items: items.map(function (item) {
+             var _a;
+             var children = item.children;
+             var entry = { media: getMediaElements(children) };
+@@ -68,15 +95,16 @@ function getAtomFeed(feedRoot) {
+  * Parse a RSS feed.
+  *
+  * @param feedRoot The root of the feed.
++ * @param items The items of the feed.
+  * @returns The parsed feed.
+  */
+-function getRssFeed(feedRoot) {
++function getRssFeed(feedRoot, items) {
+     var _a, _b;
+     var childs = (_b = (_a = getOneElement("channel", feedRoot.children)) === null || _a === void 0 ? void 0 : _a.children) !== null && _b !== void 0 ? _b : [];
+     var feed = {
+         type: feedRoot.name.substr(0, 3),
+         id: "",
+-        items: (0, legacy_js_1.getElementsByTagName)("item", feedRoot.children).map(function (item) {
++        items: items.map(function (item) {
+             var children = item.children;
+             var entry = { media: getMediaElements(children) };
+             addConditionally(entry, "id", "guid", children);
+diff --git a/lib/helpers.js b/lib/helpers.js
+index 4aec318..8daf45b 100644
+--- a/lib/helpers.js
++++ b/lib/helpers.js
+@@ -14,29 +14,55 @@ var domhandler_1 = require("domhandler");
+  * @returns Remaining nodes that aren't contained by other nodes.
+  */
+ function removeSubsets(nodes) {
+-    var idx = nodes.length;
++    var length = nodes.length;
+     /*
+-     * Check if each node (or one of its ancestors) is already contained in the
+-     * array.
++     * Membership is only ever tested against the nodes that were passed in, so
++     * collect them up front: each ancestor check is then a set lookup instead
++     * of a scan of the whole array. Each slot is read once and kept.
+      */
+-    while (--idx >= 0) {
++    var members = new Set();
++    var slots = [];
++    for (var idx = 0; idx < length; idx++) {
+         var node = nodes[idx];
+-        /*
+-         * Remove the node if it is not unique.
+-         * We are going through the array from the end, so we only
+-         * have to check nodes that preceed the node under consideration in the array.
+-         */
+-        if (idx > 0 && nodes.lastIndexOf(node, idx - 1) >= 0) {
+-            nodes.splice(idx, 1);
+-            continue;
++        slots.push(node);
++        members.add(node);
++    }
++    // A second set is only needed to drop repeats, keeping the first occurrence.
++    var seen = members.size === length ? null : new Set();
++    // Ancestors already walked, and whether they are inside a member.
++    var known = new Map();
++    var kept = 0;
++    for (var idx = 0; idx < length; idx++) {
++        var node = slots[idx];
++        if (seen !== null) {
++            if (seen.has(node))
++                continue;
++            seen.add(node);
+         }
+-        for (var ancestor = node.parent; ancestor; ancestor = ancestor.parent) {
+-            if (nodes.includes(ancestor)) {
+-                nodes.splice(idx, 1);
+-                break;
+-            }
++        var ancestor = node.parent;
++        while (ancestor && !members.has(ancestor) && !known.has(ancestor)) {
++            ancestor = ancestor.parent;
+         }
++        var contained = ancestor
++            ? members.has(ancestor) || known.get(ancestor) === true
++            : false;
++        // Remember the walk, so chains shared by many members are visited once.
++        for (var walked = node.parent; walked && walked !== ancestor; walked = walked.parent) {
++            known.set(walked, contained);
++        }
++        if (contained)
++            continue;
++        /*
++         * Compact the survivors in place, as the splices did. Only write when
++         * the value actually moves, so that an array needing no changes is
++         * never written to.
++         */
++        if (kept !== idx)
++            nodes[kept] = node;
++        kept++;
+     }
++    if (kept !== length)
++        nodes.length = kept;
+     return nodes;
+ }
+ /**
+@@ -85,27 +111,31 @@ function compareDocumentPosition(nodeA, nodeB) {
+     }
+     var current = (0, domhandler_1.hasChildren)(nodeA) ? nodeA : nodeA.parent;
+     while (current) {
+-        aParents.unshift(current);
++        aParents.push(current);
+         current = current.parent;
+     }
+     current = (0, domhandler_1.hasChildren)(nodeB) ? nodeB : nodeB.parent;
+     while (current) {
+-        bParents.unshift(current);
++        bParents.push(current);
+         current = current.parent;
+     }
+-    var maxIdx = Math.min(aParents.length, bParents.length);
+-    var idx = 0;
+-    while (idx < maxIdx && aParents[idx] === bParents[idx]) {
+-        idx++;
++    // The chains run leaf to root; compare them from the root end.
++    var aIdx = aParents.length - 1;
++    var bIdx = bParents.length - 1;
++    while (aIdx >= 0 && bIdx >= 0 && aParents[aIdx] === bParents[bIdx]) {
++        aIdx--;
++        bIdx--;
+     }
+-    if (idx === 0) {
++    if (aIdx === aParents.length - 1) {
+         return DocumentPosition.DISCONNECTED;
+     }
+-    var sharedParent = aParents[idx - 1];
++    var sharedParent = aParents[aIdx + 1];
+     var siblings = sharedParent.children;
+-    var aSibling = aParents[idx];
+-    var bSibling = bParents[idx];
+-    if (siblings.indexOf(aSibling) > siblings.indexOf(bSibling)) {
++    // As before, a chain that ends at the shared parent has no sibling (`undefined`).
++    var aSibling = aIdx >= 0 ? aParents[aIdx] : undefined;
++    var bSibling = bIdx >= 0 ? bParents[bIdx] : undefined;
++    if (siblings.indexOf(aSibling) >
++        siblings.indexOf(bSibling)) {
+         if (sharedParent === nodeB) {
+             return DocumentPosition.FOLLOWING | DocumentPosition.CONTAINED_BY;
+         }
+@@ -126,7 +156,24 @@ function compareDocumentPosition(nodeA, nodeB) {
+  * @returns Collection of unique nodes, sorted in document order.
+  */
+ function uniqueSort(nodes) {
+-    nodes = nodes.filter(function (node, i, arr) { return !arr.includes(node, i + 1); });
++    /*
++     * Keep the LAST occurrence of each node, as `arr.includes(node, i + 1)`
++     * did, and skip holes in a sparse array, as `filter` did. Walking
++     * backwards and reversing makes the dedupe linear instead of quadratic.
++     */
++    var seen = new Set();
++    var unique = [];
++    for (var idx = nodes.length - 1; idx >= 0; idx--) {
++        if (!(idx in nodes))
++            continue;
++        var node = nodes[idx];
++        if (!seen.has(node)) {
++            seen.add(node);
++            unique.push(node);
++        }
++    }
++    unique.reverse();
++    nodes = unique;
+     nodes.sort(function (a, b) {
+         var relative = compareDocumentPosition(a, b);
+         if (relative & DocumentPosition.PRECEDING) {
+diff --git a/lib/querying.js b/lib/querying.js
+index f3e3fa9..0201e3f 100644
+--- a/lib/querying.js
++++ b/lib/querying.js
+@@ -39,19 +39,20 @@ function find(test, nodes, recurse, limit) {
+     /** Stack of the indices within the arrays. */
+     var indexStack = [0];
+     for (;;) {
++        var top = nodeStack.length - 1;
+         // First, check if the current array has any more elements to look at.
+-        if (indexStack[0] >= nodeStack[0].length) {
++        if (indexStack[top] >= nodeStack[top].length) {
+             // If we have no more arrays to look at, we are done.
+             if (indexStack.length === 1) {
+                 return result;
+             }
+             // Otherwise, remove the current array from the stack.
+-            nodeStack.shift();
+-            indexStack.shift();
++            nodeStack.pop();
++            indexStack.pop();
+             // Loop back to the start to continue with the next array.
+             continue;
+         }
+-        var elem = nodeStack[0][indexStack[0]++];
++        var elem = nodeStack[top][indexStack[top]++];
+         if (test(elem)) {
+             result.push(elem);
+             if (--limit <= 0)
+@@ -62,8 +63,8 @@ function find(test, nodes, recurse, limit) {
+              * Add the children to the stack. We are depth-first, so this is
+              * the next array we look at.
+              */
+-            indexStack.unshift(0);
+-            nodeStack.unshift(elem.children);
++            indexStack.push(0);
++            nodeStack.push(elem.children);
+         }
+     }
+ }
+@@ -96,8 +97,64 @@ function findOne(test, nodes, recurse) {
+         if ((0, domhandler_1.isTag)(node) && test(node)) {
+             return node;
+         }
+-        if (recurse && (0, domhandler_1.hasChildren)(node) && node.children.length > 0) {
+-            var found = findOne(test, node.children, true);
++        if (!(recurse && (0, domhandler_1.hasChildren)(node)))
++            continue;
++        var children = node.children;
++        if (children.length > 0) {
++            var found = findOneNested(test, children, 1);
++            if (found)
++                return found;
++        }
++    }
++    return null;
++}
++/**
++ * `findOne` that recurses for the first levels of nesting only, then
++ * continues with an explicit stack, so deeply nested documents cannot
++ * overflow the call stack.
++ *
++ * @param test Function to test nodes on.
++ * @param nodes Array of nodes to search.
++ * @param depth Number of levels above `nodes` that were searched recursively.
++ * @returns The first node that passes `test`.
++ */
++function findOneNested(test, nodes, depth) {
++    if (depth > 256) {
++        /** Stack of the arrays we are looking at, innermost last. */
++        var nodeStack = [nodes];
++        /** Stack of the indices within the arrays. */
++        var indexStack = [0];
++        while (nodeStack.length > 0) {
++            var top = nodeStack.length - 1;
++            if (indexStack[top] >= nodeStack[top].length) {
++                nodeStack.pop();
++                indexStack.pop();
++                continue;
++            }
++            var node = nodeStack[top][indexStack[top]++];
++            if ((0, domhandler_1.isTag)(node) && test(node)) {
++                return node;
++            }
++            if (!(0, domhandler_1.hasChildren)(node))
++                continue;
++            var children = node.children;
++            if (children.length > 0) {
++                nodeStack.push(children);
++                indexStack.push(0);
++            }
++        }
++        return null;
++    }
++    for (var i = 0; i < nodes.length; i++) {
++        var node = nodes[i];
++        if ((0, domhandler_1.isTag)(node) && test(node)) {
++            return node;
++        }
++        if (!(0, domhandler_1.hasChildren)(node))
++            continue;
++        var children = node.children;
++        if (children.length > 0) {
++            var found = findOneNested(test, children, depth + 1);
+             if (found)
+                 return found;
+         }
+@@ -113,10 +170,7 @@ function findOne(test, nodes, recurse) {
+  * @returns Whether a tree of nodes contains at least one node passing the test.
+  */
+ function existsOne(test, nodes) {
+-    return (Array.isArray(nodes) ? nodes : [nodes]).some(function (node) {
+-        return ((0, domhandler_1.isTag)(node) && test(node)) ||
+-            ((0, domhandler_1.hasChildren)(node) && existsOne(test, node.children));
+-    });
++    return findOne(test, nodes) !== null;
+ }
+ /**
+  * Search an array of nodes and their children for elements passing a test function.
+@@ -133,22 +187,23 @@ function findAll(test, nodes) {
+     var nodeStack = [Array.isArray(nodes) ? nodes : [nodes]];
+     var indexStack = [0];
+     for (;;) {
+-        if (indexStack[0] >= nodeStack[0].length) {
++        var top = nodeStack.length - 1;
++        if (indexStack[top] >= nodeStack[top].length) {
+             if (nodeStack.length === 1) {
+                 return result;
+             }
+             // Otherwise, remove the current array from the stack.
+-            nodeStack.shift();
+-            indexStack.shift();
++            nodeStack.pop();
++            indexStack.pop();
+             // Loop back to the start to continue with the next array.
+             continue;
+         }
+-        var elem = nodeStack[0][indexStack[0]++];
++        var elem = nodeStack[top][indexStack[top]++];
+         if ((0, domhandler_1.isTag)(elem) && test(elem))
+             result.push(elem);
+         if ((0, domhandler_1.hasChildren)(elem) && elem.children.length > 0) {
+-            indexStack.unshift(0);
+-            nodeStack.unshift(elem.children);
++            indexStack.push(0);
++            nodeStack.push(elem.children);
+         }
+     }
+ }
+diff --git a/lib/stringify.js b/lib/stringify.js
+index 5723254..a9524ba 100644
+--- a/lib/stringify.js
++++ b/lib/stringify.js
+@@ -42,15 +42,7 @@ function getInnerHTML(node, options) {
+  * @returns `node`'s inner text.
+  */
+ function getText(node) {
+-    if (Array.isArray(node))
+-        return node.map(getText).join("");
+-    if ((0, domhandler_1.isTag)(node))
+-        return node.name === "br" ? "\n" : getText(node.children);
+-    if ((0, domhandler_1.isCDATA)(node))
+-        return getText(node.children);
+-    if ((0, domhandler_1.isText)(node))
+-        return node.data;
+-    return "";
++    return collectText(node, "getText");
+ }
+ /**
+  * Get a node's text content. Ignores comments.
+@@ -61,14 +53,7 @@ function getText(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/textContent}
+  */
+ function textContent(node) {
+-    if (Array.isArray(node))
+-        return node.map(textContent).join("");
+-    if ((0, domhandler_1.hasChildren)(node) && !(0, domhandler_1.isComment)(node)) {
+-        return textContent(node.children);
+-    }
+-    if ((0, domhandler_1.isText)(node))
+-        return node.data;
+-    return "";
++    return collectText(node, "textContent");
+ }
+ /**
+  * Get a node's inner text, ignoring `<script>` and `<style>` tags. Ignores comments.
+@@ -79,10 +64,84 @@ function textContent(node) {
+  * @see {@link https://developer.mozilla.org/en-US/docs/Web/API/Node/innerText}
+  */
+ function innerText(node) {
+-    if (Array.isArray(node))
+-        return node.map(innerText).join("");
+-    if ((0, domhandler_1.hasChildren)(node) && (node.type === domelementtype_1.ElementType.Tag || (0, domhandler_1.isCDATA)(node))) {
+-        return innerText(node.children);
++    return collectText(node, "innerText");
++}
++/**
++ * Concatenates the text of `node` and its descendants, using an explicit
++ * stack so that deeply nested documents cannot overflow the call stack.
++ *
++ * As with `Array#map`, holes in sparse arrays are skipped and nodes appended
++ * to a list while it is read are left out.
++ *
++ * @param node Node or nodes to read.
++ * @param rule The text function whose rules apply to each node.
++ * @returns The text of `node`.
++ */
++function collectText(node, rule) {
++    var nodes = Array.isArray(node) ? node : readNode(node, rule);
++    if (typeof nodes === "string")
++        return nodes;
++    var end = nodes.length;
++    if (end === 0)
++        return "";
++    var text = "";
++    var parents = [];
++    var indices = [];
++    // Each list is read up to the length it had when the walk entered it.
++    var ends = [];
++    var depth = 0;
++    var index = 0;
++    for (;;) {
++        if (index >= end) {
++            if (depth === 0)
++                return text;
++            nodes = parents[--depth];
++            index = indices[depth];
++            end = ends[depth];
++            continue;
++        }
++        // Skip holes, as `Array#map` did.
++        if (!(index in nodes)) {
++            index++;
++            continue;
++        }
++        var current = nodes[index++];
++        var result = readNode(current, rule);
++        if (typeof result === "string") {
++            text += result;
++        }
++        else if (result.length > 0) {
++            // Only come back to this list if it has more nodes to read.
++            if (index < end) {
++                parents[depth] = nodes;
++                indices[depth] = index;
++                ends[depth++] = end;
++            }
++            nodes = result;
++            end = nodes.length;
++            index = 0;
++        }
++    }
++}
++/**
++ * @param node Node to read.
++ * @param rule The text function whose rules apply.
++ * @returns The text of `node` itself, or the children its text is made of.
++ */
++function readNode(node, rule) {
++    if (rule === "getText") {
++        if ((0, domhandler_1.isTag)(node))
++            return node.name === "br" ? "\n" : node.children;
++        if ((0, domhandler_1.isCDATA)(node))
++            return node.children;
++    }
++    else if (rule === "textContent") {
++        if ((0, domhandler_1.hasChildren)(node) && !(0, domhandler_1.isComment)(node))
++            return node.children;
++    }
++    else if ((0, domhandler_1.hasChildren)(node) &&
++        (node.type === domelementtype_1.ElementType.Tag || (0, domhandler_1.isCDATA)(node))) {
++        return node.children;
+     }
+     if ((0, domhandler_1.isText)(node))
+         return node.data;
+diff --git a/lib/traversal.js b/lib/traversal.js
+index 0e14fbe..32e1534 100644
+--- a/lib/traversal.js
++++ b/lib/traversal.js
+@@ -48,9 +48,11 @@ function getSiblings(elem) {
+     var siblings = [elem];
+     var prev = elem.prev, next = elem.next;
+     while (prev != null) {
+-        siblings.unshift(prev);
++        siblings.push(prev);
+         (_a = prev, prev = _a.prev);
+     }
++    if (siblings.length > 1)
++        siblings.reverse();
+     while (next != null) {
+         siblings.push(next);
+         (_b = next, next = _b.next);

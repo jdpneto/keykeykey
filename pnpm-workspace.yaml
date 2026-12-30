@@ -16,6 +16,23 @@ allowBuilds:
 
 patchedDependencies:
   'react-native-argon2@4.0.0': patches/react-native-argon2@4.0.0.patch
+  # Security backports (2026-12-30) for cheerio 1.2.0's selector stack inside
+  # web-ext's addons-linter. The fixes only exist in css-what 8.1 / domutils
+  # 4.1, which cheerio-select 2.1.0 / css-select 5 cannot use (they need
+  # `DomUtils.isTag` and css-select 5's `_compileToken`). Each patch is the
+  # upstream fix commits rebuilt on the 3.x/6.x tag with that tag's toolchain;
+  # osv-scanner.toml ignores the advisories for exactly these versions. Drop
+  # both once cheerio ships on css-select 7 / domutils 4.
+  # - css-what: GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff (iterative
+  #   parse/stringify), GHSA-4x64-245j-54h4 (reject `{ } @` name starts,
+  #   escape 8.1.0's special-character set).
+  'css-what@6.2.2': patches/css-what@6.2.2.patch
+  # - domutils: GHSA-5pwf-qwq7-cwxj, GHSA-f3vc-4w2g-4762 (stack overflow in
+  #   findOne/existsOne/getElementById and text extraction), GHSA-qx47-vpjg-465w,
+  #   GHSA-pvqx-4ghw-x6gp, GHSA-42h4-gpjh-8xhf (quadratic find/findAll,
+  #   compareDocumentPosition, removeSubsets), GHSA-67qx-9g9r-35qr (nested
+  #   getFeed items).
+  'domutils@3.2.2': patches/domutils@3.2.2.patch
 
 overrides:
   '@xmldom/xmldom@<0.8.15': '0.8.15'

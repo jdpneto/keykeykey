@@ -201,6 +201,8 @@ overrides:
   '@bacons/apple-targets>@expo/prebuild-config': ~58.0.14
 
 patchedDependencies:
+  css-what@6.2.2: 485cdaee4bfaa3117bfc671e937e0e65e84e5b0347d1a07d6afac2a08855c20d
+  domutils@3.2.2: 49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25
   react-native-argon2@4.0.0: ace57f099853c81a803d50e2d7f1007a3d4c543830c4ffec3ae9400c66dba87b
 
 importers:
@@ -10941,17 +10943,17 @@ snapshots:
     dependencies:
       boolbase: 1.0.0
       css-select: 5.2.2
-      css-what: 6.2.2
+      css-what: 6.2.2(patch_hash=485cdaee4bfaa3117bfc671e937e0e65e84e5b0347d1a07d6afac2a08855c20d)
       domelementtype: 2.3.0
       domhandler: 5.0.3
-      domutils: 3.2.2
+      domutils: 3.2.2(patch_hash=49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25)
 
   cheerio@1.2.0:
     dependencies:
       cheerio-select: 2.1.0
       dom-serializer: 2.0.0
       domhandler: 5.0.3
-      domutils: 3.2.2
+      domutils: 3.2.2(patch_hash=49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25)
       encoding-sniffer: 0.2.1
       htmlparser2: 10.1.0
       parse5: 8.1.1
@@ -11105,9 +11107,9 @@ snapshots:
   css-select@5.2.2:
     dependencies:
       boolbase: 1.0.0
-      css-what: 6.2.2
+      css-what: 6.2.2(patch_hash=485cdaee4bfaa3117bfc671e937e0e65e84e5b0347d1a07d6afac2a08855c20d)
       domhandler: 5.0.3
-      domutils: 3.2.2
+      domutils: 3.2.2(patch_hash=49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25)
       nth-check: 2.1.1
 
   css-tree@3.2.1:
@@ -11115,7 +11117,7 @@ snapshots:
       mdn-data: 2.27.1
       source-map-js: 1.3.0
 
-  css-what@6.2.2: {}
+  css-what@6.2.2(patch_hash=485cdaee4bfaa3117bfc671e937e0e65e84e5b0347d1a07d6afac2a08855c20d): {}
 
   css.escape@1.5.1: {}
 
@@ -11221,7 +11223,7 @@ snapshots:
     dependencies:
       domelementtype: 3.0.0
 
-  domutils@3.2.2:
+  domutils@3.2.2(patch_hash=49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25):
     dependencies:
       dom-serializer: 2.0.0
       domelementtype: 2.3.0
@@ -12020,7 +12022,7 @@ snapshots:
     dependencies:
       domelementtype: 2.3.0
       domhandler: 5.0.3
-      domutils: 3.2.2
+      domutils: 3.2.2(patch_hash=49807ae0c14ce09a6787ebe07749a7c56818e225e4410c55e4dd253f48885a25)
       entities: 7.0.1
 
   http-errors@2.0.1:
