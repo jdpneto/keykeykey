@@ -3,16 +3,17 @@
 //! Every outbound HTTPS request (WebDAV sync proxy, OAuth token exchange) must
 //! use a client from [`client_builder`], which pins the TLS policy:
 //!
-//! * Crypto: rustls with the **`aws-lc-rs`** provider built with the
-//!   `prefer-post-quantum` feature, so the hybrid post-quantum key exchange
-//!   **X25519MLKEM768** is offered first (with an X25519 key share alongside,
-//!   so classical servers need no HelloRetryRequest). This defeats
+//! * Crypto: rustls (>= 0.23.49) with the **`aws-lc-rs`** provider, so the
+//!   hybrid post-quantum key exchange **X25519MLKEM768** is offered first
+//!   (with a P-384 key share alongside, rustls's preferred classical group, so
+//!   classical servers need no HelloRetryRequest). This defeats
 //!   harvest-now-decrypt-later capture of WebDAV credentials and sync traffic
 //!   when the server supports it. Do **not** switch back to the `ring`
 //!   provider to avoid the aws-lc-sys C build: ring has no ML-KEM, so every
 //!   session would be classical-only (PQC audit 2026-12-03, finding M1).
-//!   Dropping `prefer-post-quantum` would silently move X25519MLKEM768 to the
-//!   *end* of the group list, which also leaves sessions classical.
+//!   Before rustls 0.23.48, dropping the `prefer-post-quantum` feature moved
+//!   X25519MLKEM768 to the *end* of the group list; the tests below pin the
+//!   order so a regression of that kind fails CI.
 //! * Protocol: **TLS 1.3 only**. Hybrid key exchange exists only in TLS 1.3,
 //!   so allowing TLS 1.2 would let a TLS 1.2-only server (or a classical
 //!   downgrade attempt) take the session back to classical key exchange
@@ -184,8 +185,9 @@ mod tests {
         assert_eq!(
             groups.first(),
             Some(&NamedGroup::X25519MLKEM768),
-            "hybrid PQ group must be preferred (rustls `prefer-post-quantum`): {groups:?}"
+            "hybrid PQ group must be preferred: {groups:?}"
         );
+        assert!(groups.contains(&NamedGroup::secp384r1));
         assert!(groups.contains(&NamedGroup::X25519));
     }
 
@@ -284,11 +286,13 @@ mod tests {
         // No renegotiation SCSV: rustls adds it only when TLS 1.2 is enabled.
         assert!(!hello.cipher_suites.contains(&0x00ff));
         let x25519mlkem768 = u16::from(NamedGroup::X25519MLKEM768);
-        let x25519 = u16::from(NamedGroup::X25519);
+        let p384 = u16::from(NamedGroup::secp384r1);
         assert_eq!(hello.supported_groups.first(), Some(&x25519mlkem768));
-        // Hybrid share first, plus a classical X25519 share so classical
-        // servers need no HelloRetryRequest.
-        assert_eq!(hello.key_share_groups, vec![x25519mlkem768, x25519]);
+        // Hybrid share first, plus one share for the preferred classical
+        // group so classical servers need no HelloRetryRequest. rustls 0.23.49
+        // made that P-384 (was X25519): stronger, and the only classical
+        // curve CNSA 2.0 still lists.
+        assert_eq!(hello.key_share_groups, vec![x25519mlkem768, p384]);
     }
 
     #[test]
